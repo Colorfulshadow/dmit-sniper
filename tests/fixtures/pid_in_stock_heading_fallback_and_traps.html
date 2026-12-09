@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Configure - DMIT Inc.</title>
+</head>
+<body>
+  <div id="order-standard_cart">
+    <form id="frmConfigureProduct" method="post" action="/cart.php?a=confproduct">
+      <h2>LAX.AN4.Pro.Special</h2>
+      <h3>Configure</h3>
+      <div class="product-description">
+        1 vCPU<br>
+        1 GB RAM<br>
+        20 GB SSD<br>
+        1000 GB Transfer<br>
+        1 Gbps Port
+      </div>
+
+      <h3>Billing Cycle</h3>
+      <select name="billingcycle" id="inputBillingcycle">
+        <option value="monthly">Starting from $4.00 USD</option>
+        <option value="semiannually">Semi-Annually - $4.50 USD per month</option>
+        <option value="annually">Annually - $88.00 USD</option>
+        <option value="biennially">Biennially - $99.80 USD</option>
+        <option value="triennially">Triennially - $3.99/mo</option>
+      </select>
+
+      <div class="custom-fields">
+        <label><input type="checkbox" name="customfield[22]" value="agree"> Accept Special Promo Terms</label>
+      </div>
+
+      <button type="submit" id="btnCompleteProductConfig">Continue</button>
+    </form>
+  </div>
+</body>
+</html>

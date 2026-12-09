@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Shopping Cart - DMIT Inc.</title>
+</head>
+<body>
+  <div id="order-standard_cart">
+    <form id="frmConfigureProduct" method="post" action="/cart.php?a=confproduct">
+      <input type="hidden" name="configure" value="true">
+      <div class="product-info">
+        <p class="product-title">LAX.AN4.Pro.MALIBU</p>
+        <ul>
+          <li>1 vCPU</li>
+          <li>1 GB RAM</li>
+          <li>20 GB SSD</li>
+          <li>1000 GB</li>
+          <li>1 Gbps</li>
+          <li>CN2 GIA Premium Network</li>
+        </ul>
+      </div>
+
+      <div class="field-container">
+        <label for="inputBillingcycle">Choose Billing Cycle</label>
+        <select name="billingcycle" id="inputBillingcycle" class="form-control">
+          <option value="annually" selected>$49.90 USD Annually</option>
+        </select>
+      </div>
+
+      <div class="product-configurable-options">
+        <div class="form-group">
+          <label for="inputConfigOption101">Operating System</label>
+          <select name="configoption[101]" id="inputConfigOption101" class="form-control">
+            <option value="901">Debian 12 x86_64</option>
+            <option value="902">Ubuntu 24.04 LTS</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="custom-fields">
+        <label for="customfield15">SSH Key Comment</label>
+        <input type="text" name="customfield[15]" id="customfield15" value="" placeholder="Optional remark">
+      </div>
+
+      <button type="submit" id="btnCompleteProductConfig" class="btn btn-primary">Continue</button>
+    </form>
+  </div>
+</body>
+</html>

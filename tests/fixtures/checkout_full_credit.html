@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><title>Checkout - DMIT Inc.</title></head>
+<body>
+  <nav>
+    <a href="/clientarea.php">Client Area</a>
+    <a href="/logout.php">Logout</a>
+  </nav>
+  <form id="frmCheckout" method="post" action="/cart.php?a=checkout">
+    <div id="applyCreditContainer">
+      <p id="spanFullCredit">
+        You have a credit balance of $120.00 USD, which is sufficient to pay for your full order.
+      </p>
+      <p id="spanUseCredit" style="display:none;">
+        You have a credit balance of $120.00 USD.
+      </p>
+      <label><input type="radio" name="applycredit" id="useCreditOnCheckout" value="1" checked> Apply $49.90 USD credit</label>
+      <label><input type="radio" name="applycredit" id="skipCreditOnCheckout" value="0"> Do not apply credit</label>
+    </div>
+
+    <div id="paymentGatewaysContainer">
+      <label class="radio-inline">
+        <input type="radio" name="paymentmethod" value="stripe_cc" class="payment-methods is-credit-card">
+        Credit / Debit Card
+      </label>
+      <label class="radio-inline">
+        <input type="radio" name="paymentmethod" value="paypal" class="payment-methods">
+        PayPal
+      </label>
+      <label class="radio-inline">
+        <input type="radio" name="paymentmethod" value="alipay" class="payment-methods" checked>
+        Alipay
+      </label>
+      <label class="radio-inline">
+        <input type="radio" name="paymentmethod" value="cryptomus" class="payment-methods">
+        Cryptomus (USDT)
+      </label>
+    </div>
+
+    <div id="creditCardInputFields" class="hidden">
+      <input type="text" name="ccnumber" placeholder="Card Number">
+    </div>
+
+    <div class="order-total">
+      Total Due Today: <span id="totalCartPrice">$49.90 USD</span>
+    </div>
+
+    <label><input type="checkbox" name="accepttos" id="accepttos" value="on"> I have read and agree to the Terms of Service</label>
+    <button type="submit" id="btnCompleteOrder" class="btn btn-primary">Complete Order</button>
+  </form>
+</body>
+</html>

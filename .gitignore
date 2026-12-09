@@ -1,0 +1,38 @@
+# Python / uv
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# Runtime data, logs, keys & secrets (NEVER commit)
+data/
+secrets/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite*
+*.key
+*.pem
+*.log
+.env
+.env.*
+!.env.example
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

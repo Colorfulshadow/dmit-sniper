@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0">
+  <channel>
+    <title>DMIT Announcements</title>
+    <link>https://www.dmit.io/announcements</link>
+    <description>Official DMIT network and product announcements</description>
+    <item>
+      <title>Black Friday Special Restock &amp; Flash Deals</title>
+      <link>https://www.dmit.io/announcements/99/Black-Friday.html</link>
+      <description><![CDATA[
+        <p>Limited special plans are now live!</p>
+        <ul>
+          <li><a href="https://www.dmit.io/cart.php?a=add&amp;pid=888&amp;language=english">Order Flash LAX Special (PID 888)</a></li>
+          <li><a href="https://www.dmit.io/cart.php?a=add&amp;pid=186">LAX.AN4.Pro.MALIBU</a></li>
+          <li>Share link: https://www.dmit.io/cart.php%3Fa%3Dadd%26pid%3D889</li>
+          <li>Duplicate link check: <a href="/cart.php?pid=888&amp;a=add">PID 888 Mirror</a></li>
+        </ul>
+      ]]></description>
+    </item>
+  </channel>
+</rss>

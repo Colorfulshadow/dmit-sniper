@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><title>Checkout - DMIT Inc.</title></head>
+<body>
+  <nav>
+    <a href="/account/logout">Sign Out</a>
+  </nav>
+  <form id="frmCheckout" method="post" action="/cart.php?a=checkout">
+    <div id="applyCreditContainer">
+      <p id="spanFullCredit" style="display: none;">Full credit available</p>
+      <p id="spanUseCredit">
+        You have a credit balance of $12.50 USD. This can be applied to your order today.
+      </p>
+      <label><input type="radio" name="applycredit" id="useCreditOnCheckout" value="1" checked> Apply $12.50 USD credit</label>
+      <label><input type="radio" name="applycredit" id="skipCreditOnCheckout" value="0"> Do not apply credit</label>
+    </div>
+
+    <div id="paymentGatewaysContainer">
+      <label class="radio-inline">
+        <input type="radio" name="paymentmethod" value="stripe" class="payment-methods">
+        Stripe Checkout
+      </label>
+      <label class="radio-inline">
+        <input type="radio" name="paymentmethod" value="wechat" class="payment-methods" checked>
+        WeChat Pay
+      </label>
+      <label class="radio-inline">
+        <input type="radio" name="paymentmethod" value="cryptomus" class="payment-methods">
+        Cryptomus
+      </label>
+    </div>
+
+    <div id="creditCardInputFields" style="display:none;">
+      <input type="text" name="ccnumber">
+    </div>
+
+    <div class="order-total">
+      <span id="totalCartPrice">$49.90 USD</span>
+    </div>
+
+    <input type="checkbox" name="accepttos" id="accepttos">
+    <button type="submit" id="btnCompleteOrder">Complete Order</button>
+  </form>
+</body>
+</html>

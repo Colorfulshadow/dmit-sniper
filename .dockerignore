@@ -1,0 +1,31 @@
+# Python & virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Frontend dev caches (rebuilt cleanly in Stage 1)
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+
+# Local runtime state & secrets (never bake into image!)
+data/
+secrets/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+.env
+.env.*
+!.env.example
+
+# Test suite & VCS
+tests/
+.git/
+.gitignore
+.vscode/
+.idea/

@@ -1,0 +1,36 @@
+services:
+  dmit-sniper:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: dmit-sniper:1.0.0
+    container_name: dmit-sniper
+    init: true
+    shm_size: 512mb
+    # Bind strictly to host loopback by default (use SSH -L 8090:127.0.0.1:8090 or Caddy/Nginx HTTPS proxy).
+    # NEVER expose internal 5900 (x11vnc) or 6080 (websockify/noVNC) ports to host network interfaces!
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${PUBLIC_PORT:-8090}:8090"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      APP_HOST: "0.0.0.0"
+      APP_PORT: "8090"
+      DATA_DIR: "/data"
+      BROWSER_USER_DATA_DIR: "/data/chrome-profile"
+      BROWSER_EXECUTABLE_PATH: "/usr/bin/chromium"
+      LINUX_ENABLE_XVFB: "${LINUX_ENABLE_XVFB:-true}"
+      LINUX_ENABLE_NOVNC: "${LINUX_ENABLE_NOVNC:-true}"
+    volumes:
+      - dmit-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8090/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+volumes:
+  dmit-data:

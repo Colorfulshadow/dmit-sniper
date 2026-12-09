@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><title>Review &amp; Checkout - DMIT Inc.</title></head>
+<body>
+  <div id="order-standard_cart">
+    <div class="view-cart-items">
+      <div class="item">
+        <div class="row">
+          <div class="col-sm-7">
+            <span class="item-title">
+              LAX.AN4.Pro.MALIBU
+              <a href="cart.php?a=confproduct&amp;i=0" class="btn btn-link btn-xs">Edit</a>
+            </span>
+            <span class="item-group">PVM.LAX.Pro</span>
+          </div>
+          <div class="col-sm-2 item-qty">
+            <input type="number" name="qty[0]" value="1" class="form-control">
+          </div>
+          <div class="col-sm-3 item-price">
+            <span>$49.90 USD</span>
+            <a href="cart.php?a=remove&amp;r=p&amp;i=0" class="btn-remove">Remove</a>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="empty-cart">
+      <button type="button" id="btnEmptyCart" class="btn btn-warning">Empty Cart</button>
+    </div>
+
+    <div class="order-summary">
+      <div class="subtotal" id="recurring">
+        <span id="recurringMonthly" style="display:none;">
+          <span class="cost">$14.90 USD</span> Monthly
+        </span>
+        <span id="recurringAnnually">
+          <span class="cost">$49.90 USD</span> Annually
+        </span>
+        <span id="recurringBiennially" class="d-none">
+          <span class="cost">$99.80 USD</span> Biennially
+        </span>
+      </div>
+      <div class="total-due-today">
+        <span id="totalDueToday" class="amt">$49.90 USD</span>
+        <span>Total Due Today</span>
+      </div>
+      <a href="/cart.php?a=checkout&amp;language=english" id="checkout" class="btn btn-success">Checkout</a>
+    </div>
+  </div>
+</body>
+</html>

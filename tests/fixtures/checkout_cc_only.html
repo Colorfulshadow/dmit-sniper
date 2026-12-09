@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><title>Checkout - DMIT Inc.</title></head>
+<body>
+  <nav><a href="/logout.php">Logout</a></nav>
+  <form id="frmCheckout" method="post" action="/cart.php?a=checkout">
+    <div id="paymentGatewaysContainer">
+      <label class="radio-inline">
+        <input type="radio" name="paymentmethod" value="stripe_cc" class="payment-methods is-credit-card">
+        Credit Card (Stripe)
+      </label>
+      <label class="radio-inline">
+        <input type="radio" name="paymentmethod" value="direct_card" class="payment-methods" checked>
+        Direct Card Payment
+      </label>
+    </div>
+
+    <div id="creditCardInputFields">
+      <input type="text" name="ccnumber" id="inputCardNumber" placeholder="4111 1111 1111 1111">
+      <input type="text" name="ccexpirydate" placeholder="MM / YY">
+      <input type="text" name="cccvv" placeholder="CVV">
+    </div>
+
+    <span id="totalCartPrice">$49.90 USD</span>
+    <input type="checkbox" id="accepttos" name="accepttos">
+    <button type="submit" id="btnCompleteOrder">Complete Order</button>
+  </form>
+</body>
+</html>

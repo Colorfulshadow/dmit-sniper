@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><title>Client Area - Account Details - DMIT Inc.</title></head>
+<body>
+  <header>
+    <a href="/cart.php?a=view">Cart <span id="cartItemCount" class="badge">2</span></a>
+    <a href="/logout.php">Logout</a>
+  </header>
+
+  <main class="client-area">
+    <div class="panel panel-sidebar">
+      <div class="panel-heading">Available Credit Balance</div>
+      <div class="panel-body stat-credit">$68.40 USD</div>
+    </div>
+
+    <form method="post" action="/clientarea.php?action=details">
+      <input type="email" name="email" id="inputEmail" value="alicesample@example.com">
+    </form>
+  </main>
+
+  <footer>
+    Contact <a href="mailto:support@dmit.io">support@dmit.io</a>
+  </footer>
+</body>
+</html>
