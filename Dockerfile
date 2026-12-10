@@ -47,11 +47,14 @@ RUN uv sync --frozen --no-dev
 
 COPY alembic.ini ./
 COPY backend/ ./backend/
+COPY data/cf_checkbox.png ./data/cf_checkbox.png
 COPY --from=frontend-builder /frontend/dist ./frontend/dist
 COPY scripts/entrypoint-linux.sh ./scripts/entrypoint-linux.sh
 
 RUN sed -i 's/\r$//' /app/scripts/entrypoint-linux.sh \
     && chmod 0755 /app/scripts/entrypoint-linux.sh \
+    && chmod 0755 /app/data \
+    && chmod 0644 /app/data/cf_checkbox.png \
     && install -d -o console -g console /data /data/chrome-profile /data/backups /app/secrets
 
 ENV PATH="/app/.venv/bin:${PATH}" \

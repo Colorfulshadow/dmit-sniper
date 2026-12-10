@@ -13,7 +13,8 @@ frontend/dist/
 frontend/.vite/
 
 # Local runtime state & secrets (never bake into image!)
-data/
+data/*
+!data/cf_checkbox.png
 secrets/
 *.db
 *.db-shm
