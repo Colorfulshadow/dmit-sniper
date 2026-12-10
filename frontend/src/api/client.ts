@@ -15,6 +15,8 @@ import type {
   ProductFilters,
   ProductsListResponse,
   RecentProbesResponse,
+  SchedulerStatus,
+  SchedulerToggleResponse,
   SettingEntry,
   SimulationCriteria,
   SimulationResponse,
@@ -392,9 +394,25 @@ export const api = {
     });
   },
 
-  // Dashboard
+  // Dashboard & Scheduler Control
   async getDashboard(): Promise<DashboardResponse> {
     return requestJson<DashboardResponse>('/api/v1/dashboard');
+  },
+
+  async getSchedulerStatus(): Promise<SchedulerStatus> {
+    return requestJson<SchedulerStatus>('/api/v1/scheduler/status');
+  },
+
+  async pauseScheduler(): Promise<SchedulerToggleResponse> {
+    return requestJson<SchedulerToggleResponse>('/api/v1/scheduler/pause', {
+      method: 'POST',
+    });
+  },
+
+  async resumeScheduler(): Promise<SchedulerToggleResponse> {
+    return requestJson<SchedulerToggleResponse>('/api/v1/scheduler/resume', {
+      method: 'POST',
+    });
   },
 
   // Products

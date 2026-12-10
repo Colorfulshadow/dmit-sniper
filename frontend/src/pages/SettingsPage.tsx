@@ -4,6 +4,8 @@ import {
   Download,
   KeyRound,
   Monitor,
+  Pause,
+  Play,
   RefreshCw,
   Save,
   Send,
@@ -248,7 +250,12 @@ export function SettingsPage() {
   const queryClient = useQueryClient();
   const confirm = useConfirm();
   const { pushToast } = useToast();
-  const { openNoVncModal } = useGlobalActions();
+  const {
+    openNoVncModal,
+    schedulerPaused,
+    togglingSchedulerPause,
+    toggleSchedulerPause,
+  } = useGlobalActions();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const browserQuery = useQuery({
@@ -687,6 +694,25 @@ export function SettingsPage() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <Button
+              type="button"
+              variant={schedulerPaused ? 'emerald' : 'outline'}
+              size="sm"
+              loading={togglingSchedulerPause}
+              onClick={() => void toggleSchedulerPause()}
+            >
+              {schedulerPaused ? (
+                <>
+                  <Play className="w-3.5 h-3.5" />
+                  恢复全局监控
+                </>
+              ) : (
+                <>
+                  <Pause className="w-3.5 h-3.5 text-[var(--amber-fg)]" />
+                  暂停全局监控
+                </>
+              )}
+            </Button>
             <Button
               type="button"
               variant="outline"

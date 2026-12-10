@@ -152,7 +152,12 @@ def create_app(
                 discovery_source="manual",
                 evaluate_rules=False,
             ),
-            pause_scheduler_callback=scheduler.set_paused,
+            pause_scheduler_callback=lambda paused: scheduler.set_user_paused(
+                paused,
+                persist=True,
+                emit_event=True,
+                source="telegram",
+            ),
             event_bus=event_bus,
         )
 
@@ -196,6 +201,7 @@ def create_app(
                         last_error_message=str(exc)[:500],
                     )
 
+        await scheduler.sync_pause_from_db()
         if cfg.SCHEDULER_AUTO_START:
             await session_guard.start()
             await scheduler.start()

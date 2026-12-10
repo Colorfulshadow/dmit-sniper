@@ -679,6 +679,43 @@ async def test_l4_frontend_real_browser_dual_theme_responsive_and_sse_live_updat
                 description="ConfirmDialog dismissed",
             )
 
+            # 7b. Test 1-click Pause / Resume Monitoring button & amber banner (Issue #1)
+            assert await _click_button_containing(tab, "暂停监控")
+            await _wait_until(
+                lambda: _eval_ui(
+                    tab,
+                    "(document.body.textContent || '').includes('全局自动监控已暂停') && (document.body.textContent || '').includes('监控已手动暂停')",
+                ),
+                description="Global monitoring paused amber banner & badge rendered",
+            )
+            paused_status_resp = await api_client.get(
+                "/api/v1/scheduler/status",
+                headers={"Authorization": f"Bearer {api_token}"},
+            )
+            assert paused_status_resp.status_code == 200
+            assert paused_status_resp.json()["user_paused"] is True
+            await _audit_overflow_and_wcag_contrast(
+                tab,
+                expected_width=1440,
+                theme_label="dark",
+                route_label="/ (paused)",
+            )
+
+            assert await _click_button_containing(tab, "立即恢复监控")
+            await _wait_until(
+                lambda: _eval_ui(
+                    tab,
+                    "!(document.body.textContent || '').includes('全局自动监控已暂停')",
+                ),
+                description="Global monitoring resumed and amber banner cleared",
+            )
+            resumed_status_resp = await api_client.get(
+                "/api/v1/scheduler/status",
+                headers={"Authorization": f"Bearer {api_token}"},
+            )
+            assert resumed_status_resp.status_code == 200
+            assert resumed_status_resp.json()["user_paused"] is False
+
             # 8. Navigate to `/rules` & verify Two-Column Live Simulation (< 200ms) + Light Theme Screenshot 2
             assert await _click_button_containing(tab, "性价比直抢规则")
             await _wait_until(

@@ -337,10 +337,16 @@ class TelegramBotController:
                 )
 
             if cmd == "/pause":
-                target_arg = args[0].strip().lower() if args else "all"
+                target_arg = args[0].strip().lower() if args else "monitor"
                 reply = await self._cmd_pause(target_arg)
                 await self._send_reply(bot_token, chat_id, reply, thread_id=thread_id)
                 return {"handled": True, "authorized": True, "command": "pause"}
+
+            if cmd == "/resume":
+                target_arg = args[0].strip().lower() if args else "monitor"
+                reply = await self._cmd_resume(target_arg)
+                await self._send_reply(bot_token, chat_id, reply, thread_id=thread_id)
+                return {"handled": True, "authorized": True, "command": "resume"}
 
         # Free-text / forwarded link recognition containing cart.php / pid=
         extracted_pids = extract_pids_from_announcement(raw_text)
@@ -429,9 +435,13 @@ class TelegramBotController:
             limit_24h = await settings_repo.get_int(
                 "GLOBAL_DAILY_ORDER_LIMIT", self.settings.GLOBAL_DAILY_ORDER_LIMIT
             )
+            scheduler_paused = await settings_repo.get_bool(
+                "SCHEDULER_PAUSED", self.settings.SCHEDULER_PAUSED
+            )
 
         return (
             "📊 DMIT Sniper 实时守护状态\n"
+            f"• 监控调度: {'⏸ 已手动暂停 (/resume 恢复)' if scheduler_paused else '▶️ 自动轮询中 (/pause 暂停)'}\n"
             f"• 浏览器会话: {b_state.health_status} ({b_state.masked_email or '未核验邮箱'})\n"
             f"• 可用余额: ${b_state.credit_balance_usd or '0.00'} USD\n"
             f"• 活跃规则: 单品 {len(pid_rules)} 条 · 性价比条件 {len(val_rules)} 条\n"
@@ -733,7 +743,25 @@ class TelegramBotController:
             "order_id": None,
         }
 
+    async def _set_global_scheduler_paused(self, paused: bool) -> None:
+        if self.pause_scheduler_callback is not None:
+            res = self.pause_scheduler_callback(paused)
+            if asyncio.iscoroutine(res):
+                await res
+        else:
+            async with self.db.session() as session:
+                await SystemSettingsRepository(session, self.secret_manager).set_value(
+                    "SCHEDULER_PAUSED",
+                    "true" if paused else "false",
+                    group_name="scheduler",
+                    is_encrypted=False,
+                )
+
     async def _cmd_pause(self, target_arg: str) -> str:
+        if target_arg in {"monitor", "scheduler"}:
+            await self._set_global_scheduler_paused(True)
+            return "⏸ 已暂停全局后台自动监控轮询（已有规则完整保留；发送 /resume 即可恢复）。"
+
         if target_arg == "all":
             async with self.db.session() as session:
                 p_repo = PidWatchRuleRepository(session)
@@ -744,15 +772,12 @@ class TelegramBotController:
                     r.status = "paused"
                 for vr in v_rules:
                     vr.status = "paused"
-            if self.pause_scheduler_callback is not None:
-                res = self.pause_scheduler_callback(True)
-                if asyncio.iscoroutine(res):
-                    await res
+            await self._set_global_scheduler_paused(True)
             return f"⏸ 已紧急暂停全部自动盯盘与抢购规则（单品 {len(p_rules)} 条，性价比规则 {len(v_rules)} 条）。"
 
         pid = _extract_first_pid(target_arg)
         if pid is None:
-            return "用法: /pause <PID|all>"
+            return "用法: /pause [monitor|all|<PID>]"
 
         async with self.db.session() as session:
             rule = await PidWatchRuleRepository(session).get_by_pid(pid)
@@ -760,3 +785,32 @@ class TelegramBotController:
                 return f"未找到 PID #{pid} 的单品规则。"
             rule.status = "paused"
         return f"⏸ 已暂停 PID #{pid} 的监控与抢购规则。"
+
+    async def _cmd_resume(self, target_arg: str) -> str:
+        if target_arg in {"monitor", "scheduler"}:
+            await self._set_global_scheduler_paused(False)
+            return "▶️ 已恢复全局后台自动监控轮询。"
+
+        if target_arg == "all":
+            async with self.db.session() as session:
+                p_repo = PidWatchRuleRepository(session)
+                v_repo = ValueSnipeRuleRepository(session)
+                p_rules = await p_repo.list_rules(status="paused")
+                v_rules = await v_repo.list_rules(status="paused")
+                for r in p_rules:
+                    r.status = "armed"
+                for vr in v_rules:
+                    vr.status = "armed"
+            await self._set_global_scheduler_paused(False)
+            return f"▶️ 已恢复全局自动监控轮询并重激活规则（单品 {len(p_rules)} 条，性价比规则 {len(v_rules)} 条）。"
+
+        pid = _extract_first_pid(target_arg)
+        if pid is None:
+            return "用法: /resume [monitor|all|<PID>]"
+
+        async with self.db.session() as session:
+            rule = await PidWatchRuleRepository(session).get_by_pid(pid)
+            if rule is None:
+                return f"未找到 PID #{pid} 的单品规则。"
+            rule.status = "armed"
+        return f"▶️ 已恢复 PID #{pid} 的监控与抢购规则。"

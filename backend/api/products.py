@@ -552,3 +552,44 @@ async def scan_frontier_range(
         **frontier_dto,
         **scan_summary,
     }
+
+
+@router.get("/scheduler/status")
+async def get_scheduler_status_endpoint(
+    request: Request,
+    _admin: str = Depends(require_admin),
+    session: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Read current scheduler polling state, including manual `user_paused` vs CF `gate_paused`."""
+    sched = _resolve_or_build_scheduler(request)
+    return await sched.get_scheduler_status(session)
+
+
+@router.post("/scheduler/pause")
+async def pause_scheduler_endpoint(
+    request: Request,
+    _admin: str = Depends(require_admin),
+) -> dict[str, Any]:
+    """Pause all automated background DMIT polling & frontier exploration while preserving rules."""
+    sched = _resolve_or_build_scheduler(request)
+    dto = await sched.set_user_paused(True, persist=True, emit_event=True, source="web")
+    return {
+        "ok": True,
+        **dto,
+        "scheduler": dto,
+    }
+
+
+@router.post("/scheduler/resume")
+async def resume_scheduler_endpoint(
+    request: Request,
+    _admin: str = Depends(require_admin),
+) -> dict[str, Any]:
+    """Resume automated background DMIT polling & frontier exploration."""
+    sched = _resolve_or_build_scheduler(request)
+    dto = await sched.set_user_paused(False, persist=True, emit_event=True, source="web")
+    return {
+        "ok": True,
+        **dto,
+        "scheduler": dto,
+    }

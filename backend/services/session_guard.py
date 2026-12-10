@@ -248,17 +248,39 @@ class SessionGuard:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
+    def notify_scheduler_resumed(self) -> None:
+        """Wake background cooldown recovery timer after manual scheduler pause is cleared."""
+        if (
+            self._running
+            and self._circuit_open
+            and self._health_status in {"cooldown_retrying", "challenge_gated", "proxy_error"}
+        ):
+            if self._next_auto_recovery_at is None:
+                self._schedule_next_recovery(advance_attempt=False)
+            else:
+                self._recovery_wake.set()
+
     async def _auto_recovery_loop(self) -> None:
         while self._running:
             try:
+                user_paused = bool(
+                    self._scheduler is not None
+                    and getattr(self._scheduler, "user_paused", False)
+                )
                 if (
-                    not self._circuit_open
+                    user_paused
+                    or not self._circuit_open
                     or self._health_status not in {"cooldown_retrying", "challenge_gated", "proxy_error"}
                     or self._next_auto_recovery_at is None
                 ):
                     self._recovery_wake.clear()
+                    user_paused = bool(
+                        self._scheduler is not None
+                        and getattr(self._scheduler, "user_paused", False)
+                    )
                     if (
-                        not self._circuit_open
+                        user_paused
+                        or not self._circuit_open
                         or self._health_status not in {"cooldown_retrying", "challenge_gated", "proxy_error"}
                         or self._next_auto_recovery_at is None
                     ):
@@ -277,7 +299,14 @@ class SessionGuard:
                         pass
                     continue
 
-                if self._running and self._circuit_open:
+                if (
+                    self._running
+                    and self._circuit_open
+                    and not bool(
+                        self._scheduler is not None
+                        and getattr(self._scheduler, "user_paused", False)
+                    )
+                ):
                     logger.info(
                         "Gate cooldown elapsed (attempt #%d); performing passive auto-recovery check",
                         self._recovery_attempt + 1,

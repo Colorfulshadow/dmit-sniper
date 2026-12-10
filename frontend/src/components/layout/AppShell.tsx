@@ -11,6 +11,8 @@ import {
   Menu,
   Monitor,
   Moon,
+  Pause,
+  Play,
   Plus,
   Radio,
   RefreshCw,
@@ -23,7 +25,7 @@ import {
   X,
 } from 'lucide-react';
 import { api, normalizeProduct } from '@/api/client';
-import type { Product, ProductsListResponse } from '@/api/types';
+import type { DashboardResponse, Product, ProductsListResponse } from '@/api/types';
 import {
   GlobalActionsContext,
   type PidRuleDrawerTarget,
@@ -83,6 +85,7 @@ export function AppShell({
   const [probingPids, setProbingPids] = useState<Record<number, boolean>>({});
   const [watchingPendingPids, setWatchingPendingPids] = useState<Record<number, boolean>>({});
   const [togglingLive, setTogglingLive] = useState(false);
+  const [togglingSchedulerPause, setTogglingSchedulerPause] = useState(false);
   const [takingOver, setTakingOver] = useState(false);
   const [verifyingSession, setVerifyingSession] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -152,6 +155,7 @@ export function AppShell({
     latestProbe || recentProbesMiniQuery.data?.items?.[0] || null;
 
   // Next snipe poll countdown calculation
+  const isUserPaused = Boolean(scheduler?.user_paused);
   const nextPollMs = toEpochMs(scheduler?.next_snipe_poll_at);
   const countdownSec =
     nextPollMs !== null
@@ -484,6 +488,54 @@ export function AppShell({
     [specialProductsQuery.data?.items, unwatchProductDirect, watchProductDirect],
   );
 
+  const toggleSchedulerPause = useCallback(async () => {
+    if (togglingSchedulerPause) return;
+    setTogglingSchedulerPause(true);
+    try {
+      const res = isUserPaused
+        ? await api.resumeScheduler()
+        : await api.pauseScheduler();
+      const nextSched = res.scheduler ?? res;
+      queryClient.setQueryData<DashboardResponse>(['dashboard'], (old) => {
+        if (!old) return old;
+        return {
+          ...old,
+          scheduler: {
+            ...old.scheduler,
+            ...nextSched,
+          },
+        };
+      });
+      void Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['dashboard'] }),
+        queryClient.invalidateQueries({ queryKey: ['events'] }),
+        queryClient.invalidateQueries({ queryKey: ['settings'] }),
+      ]);
+      pushToast(
+        nextSched.user_paused
+          ? {
+              tone: 'warning',
+              title: '已暂停全局自动监控',
+              description:
+                '后台定时探测与前哨连号嗅探已停止（防 CF 门禁），已有规则配置完整保留',
+            }
+          : {
+              tone: 'success',
+              title: '已恢复全局自动监控',
+              description: '后台分级探测与前向连号嗅探已恢复运行',
+            },
+      );
+    } catch (err) {
+      pushToast({
+        tone: 'error',
+        title: isUserPaused ? '恢复监控失败' : '暂停监控失败',
+        description: err instanceof Error ? err.message : '请稍后重试',
+      });
+    } finally {
+      setTogglingSchedulerPause(false);
+    }
+  }, [isUserPaused, togglingSchedulerPause, queryClient, pushToast]);
+
   const actionsValue = {
     openCommandPalette: () => setPaletteOpen(true),
     openBatchAddModal: (initialText = '') => {
@@ -502,6 +554,9 @@ export function AppShell({
     unwatchProductDirect,
     probingPids,
     watchingPendingPids,
+    schedulerPaused: isUserPaused,
+    togglingSchedulerPause,
+    toggleSchedulerPause,
   };
 
   return (
@@ -719,7 +774,9 @@ export function AppShell({
 
                 {/* Next Snipe Poll Countdown */}
                 <div className="hidden sm:inline-flex items-center gap-1.5 text-xs text-fg-secondary num-tabular">
-                  {isSilentCooldown ? (
+                  {isUserPaused ? (
+                    <Badge tone="amber">监控已手动暂停</Badge>
+                  ) : isSilentCooldown ? (
                     <span className="px-2 py-1 rounded-md bg-surface-subtle border border-border-subtle">
                       静默冷却重验:{' '}
                       <strong className="text-fg">
@@ -790,6 +847,35 @@ export function AppShell({
 
                 <Button
                   type="button"
+                  variant={isUserPaused ? 'emerald' : 'outline'}
+                  size="sm"
+                  loading={togglingSchedulerPause}
+                  onClick={() => void toggleSchedulerPause()}
+                  aria-label={isUserPaused ? '恢复监控' : '暂停监控'}
+                  title={
+                    isUserPaused
+                      ? '点击立即恢复后台自动探测与前哨连号嗅探'
+                      : '一键暂停后台自动探测与前哨嗅探（防长时间空跑触发 CF 验证，无需停止 Docker）'
+                  }
+                  data-testid="toggle-scheduler-pause"
+                >
+                  {isUserPaused ? (
+                    <>
+                      <Play className="w-3.5 h-3.5" />
+                      <span className="hidden sm:inline">恢复监控</span>
+                      <span className="sm:hidden">恢复</span>
+                    </>
+                  ) : (
+                    <>
+                      <Pause className="w-3.5 h-3.5 text-[var(--amber-fg)]" />
+                      <span className="hidden sm:inline">暂停监控</span>
+                      <span className="sm:hidden">暂停</span>
+                    </>
+                  )}
+                </Button>
+
+                <Button
+                  type="button"
                   variant="primary"
                   size="sm"
                   onClick={() => {
@@ -817,6 +903,28 @@ export function AppShell({
                 </button>
               </div>
             </div>
+
+            {/* Amber Banner when User Manually Paused Global Monitoring */}
+            {isUserPaused && (
+              <div className="px-3 sm:px-5 py-2 badge-amber border-t flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="flex items-center gap-2 min-w-0">
+                  <Pause className="w-3.5 h-3.5 shrink-0" />
+                  <span>
+                    <strong>全局自动监控已暂停</strong> — 后台已停止向 DMIT 发送定时探测与前哨嗅探请求（防 CF 门禁），您的盯盘与抢购规则均已完整保留。
+                  </span>
+                </span>
+                <Button
+                  type="button"
+                  variant="emerald"
+                  size="xs"
+                  loading={togglingSchedulerPause}
+                  onClick={() => void toggleSchedulerPause()}
+                >
+                  <Play className="w-3.5 h-3.5" />
+                  立即恢复监控
+                </Button>
+              </div>
+            )}
 
             {/* Crimson Circuit-Breaker Banner when Gated or Login Expired */}
             {isGatedOrExpired && (
@@ -941,6 +1049,8 @@ export function AppShell({
           }}
           onOpenFrontier={() => setFrontierOpen(true)}
           onVerifyBrowser={() => void handleVerifySession()}
+          schedulerPaused={isUserPaused}
+          onToggleSchedulerPause={() => void toggleSchedulerPause()}
         />
 
         <BatchAddPidModal

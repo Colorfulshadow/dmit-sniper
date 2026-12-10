@@ -977,6 +977,7 @@ class SystemSettingsRepository:
     INTERNAL_HIDDEN_KEYS = INTERNAL_HIDDEN_SETTING_KEYS
 
     DEFAULT_KEY_GROUPS: dict[str, str] = {
+        "SCHEDULER_PAUSED": "scheduler",
         "SNIPE_POLL_SECONDS": "scheduler",
         "WATCHLIST_POLL_SECONDS": "scheduler",
         "ANNOUNCEMENT_POLL_SECONDS": "scheduler",

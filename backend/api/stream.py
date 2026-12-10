@@ -44,6 +44,8 @@ async def sse_stream(
         initial_hb = {
             "ts": now_ts,
             "paused": bool(getattr(scheduler, "paused", False)) if scheduler else False,
+            "user_paused": bool(getattr(scheduler, "user_paused", False)) if scheduler else False,
+            "gate_paused": bool(getattr(scheduler, "gate_paused", False)) if scheduler else False,
             "next_snipe_poll_at": (
                 getattr(scheduler, "next_snipe_poll_at", None) if scheduler else None
             ),
@@ -71,6 +73,8 @@ async def sse_stream(
                     hb_payload = {
                         "ts": hb_ts,
                         "paused": bool(getattr(scheduler, "paused", False)) if scheduler else False,
+                        "user_paused": bool(getattr(scheduler, "user_paused", False)) if scheduler else False,
+                        "gate_paused": bool(getattr(scheduler, "gate_paused", False)) if scheduler else False,
                         "next_snipe_poll_at": (
                             getattr(scheduler, "next_snipe_poll_at", None) if scheduler else None
                         ),

@@ -494,12 +494,14 @@ class TieredScheduler:
         self.frontier_explorer = FrontierExplorer(self)
         self.announcement_extractor = AnnouncementExtractor(self)
 
-        self._user_paused: bool = False
+        self._user_paused: bool = bool(settings.SCHEDULER_PAUSED)
+        self._user_paused_explicit: bool = False
         self._gate_paused: bool = False
         self._running: bool = False
         self._tasks: list[asyncio.Task[None]] = []
         self._probe_lock = asyncio.Lock()
         self._throttle_lock = asyncio.Lock()
+        self._snipe_wake = asyncio.Event()
         self._last_probe_finished_mono: float = 0.0
         self._last_catalog_sync_at: float = 0.0
 
@@ -515,17 +517,141 @@ class TieredScheduler:
             self.snipe_dispatcher = checkout_orchestrator.enqueue_snipe
 
     @property
+    def user_paused(self) -> bool:
+        return self._user_paused
+
+    @property
+    def gate_paused(self) -> bool:
+        return self._gate_paused or self.session_guard.is_circuit_open
+
+    @property
     def paused(self) -> bool:
         return self._user_paused or self._gate_paused or self.session_guard.is_circuit_open
 
     def set_paused(self, paused: bool) -> None:
         self._user_paused = bool(paused)
+        self._user_paused_explicit = True
+        self._broadcast_pause_heartbeat_nowait()
 
     def pause(self) -> None:
-        self._user_paused = True
+        self.set_paused(True)
 
     def resume(self) -> None:
-        self._user_paused = False
+        self.set_paused(False)
+
+    async def sync_pause_from_db(
+        self,
+        session: AsyncSession | None = None,
+        *,
+        force: bool = False,
+    ) -> bool:
+        """Load persisted `SCHEDULER_PAUSED` flag from `system_settings` into `_user_paused`."""
+        if self._user_paused_explicit and not force:
+            return self._user_paused
+
+        async def _load(sess: AsyncSession) -> bool:
+            secret_mgr = SecretManager.from_settings(self.settings)
+            s_repo = SystemSettingsRepository(sess, secret_mgr)
+            return await s_repo.get_bool("SCHEDULER_PAUSED", self.settings.SCHEDULER_PAUSED)
+
+        if session is not None:
+            loaded = await _load(session)
+        else:
+            async with self.db.session() as sess:
+                loaded = await _load(sess)
+        self._user_paused = bool(loaded)
+        return self._user_paused
+
+    async def set_user_paused(
+        self,
+        paused: bool,
+        *,
+        persist: bool = True,
+        emit_event: bool = True,
+        source: str = "web",
+    ) -> dict[str, Any]:
+        """Pause or resume global background polling, persist to SQLite, and broadcast live SSE state."""
+        target = bool(paused)
+        was_user_paused = self._user_paused
+        self._user_paused = target
+        self._user_paused_explicit = True
+
+        evt_dict: dict[str, Any] | None = None
+        snipe_s: int = self.settings.SNIPE_POLL_SECONDS
+        now = int(time.time())
+
+        async with self.db.session() as session:
+            secret_mgr = SecretManager.from_settings(self.settings)
+            s_repo = SystemSettingsRepository(session, secret_mgr)
+            if persist:
+                await s_repo.set_value(
+                    "SCHEDULER_PAUSED",
+                    "true" if target else "false",
+                    group_name="scheduler",
+                    is_encrypted=False,
+                )
+            snipe_s, _, _, _, _ = await self._get_poll_intervals(session)
+
+            if emit_event and was_user_paused != target:
+                source_note = "Telegram 指令" if source == "telegram" else "控制台操作"
+                if target:
+                    evt = await EventRepository(session).create_event(
+                        kind="system",
+                        severity="warning",
+                        title="已手动暂停全局自动监控轮询",
+                        message=(
+                            f"通过{source_note}已暂停后台所有定时探测、前向新连号嗅探与目录巡航（不会向 DMIT 发送自动请求，已有盯盘与抢购规则完整保留）。"
+                        ),
+                        ts=now,
+                    )
+                else:
+                    evt = await EventRepository(session).create_event(
+                        kind="system",
+                        severity="info",
+                        title="已恢复全局自动监控轮询",
+                        message=f"通过{source_note}已恢复后台分级探测与前向连号嗅探调度。",
+                        ts=now,
+                    )
+                evt_dict = evt.to_dict(include_deliveries=True)
+
+            status_dto = await self.get_scheduler_status(session)
+
+        if not target:
+            notify_fn = getattr(self.session_guard, "notify_scheduler_resumed", None)
+            if callable(notify_fn):
+                notify_fn()
+            if self._running and not self.paused:
+                # Only wake _snipe_loop immediately if a full poll interval already elapsed while paused,
+                # preventing rapid Pause/Resume clicks from bursting requests to DMIT.
+                if (
+                    self._last_probe_finished_mono > 0.0
+                    and (time.monotonic() - self._last_probe_finished_mono) >= float(snipe_s)
+                ):
+                    self._snipe_wake.set()
+                elif self.next_snipe_poll_at is None or self.next_snipe_poll_at <= now:
+                    self.next_snipe_poll_at = int(
+                        now + compute_jittered_interval(float(snipe_s), rng=self.rng)
+                    )
+                    status_dto["next_snipe_poll_at"] = self.next_snipe_poll_at
+
+        await self.event_bus.publish(
+            "heartbeat",
+            {
+                "paused": self.paused,
+                "user_paused": self._user_paused,
+                "gate_paused": self.gate_paused,
+                "next_snipe_poll_at": self.next_snipe_poll_at,
+                "snipe_poll_seconds": snipe_s,
+                "ts": now,
+            },
+        )
+        if evt_dict is not None:
+            await self.event_bus.publish(
+                "event.created",
+                {"event": evt_dict, **evt_dict},
+            )
+
+        return status_dto
 
     def _broadcast_pause_heartbeat_nowait(self) -> None:
         try:
@@ -535,6 +661,8 @@ class TieredScheduler:
                     "heartbeat",
                     {
                         "paused": self.paused,
+                        "user_paused": self._user_paused,
+                        "gate_paused": self.gate_paused,
                         "next_snipe_poll_at": self.next_snipe_poll_at,
                         "ts": int(time.time()),
                     },
@@ -593,9 +721,15 @@ class TieredScheduler:
                 self._last_probe_finished_mono = time.monotonic()
 
     async def reload_settings(self) -> None:
-        """Refresh runtime poll cadence after PATCH /api/v1/settings and broadcast immediate heartbeat."""
+        """Refresh runtime poll cadence & pause state after PATCH /api/v1/settings and broadcast immediate heartbeat."""
+        was_user_paused = self._user_paused
         async with self.db.session() as session:
+            await self.sync_pause_from_db(session, force=True)
             snipe_s, _, _, _, _ = await self._get_poll_intervals(session)
+        if was_user_paused and not self._user_paused:
+            notify_fn = getattr(self.session_guard, "notify_scheduler_resumed", None)
+            if callable(notify_fn):
+                notify_fn()
         if self._running:
             self.next_snipe_poll_at = int(
                 time.time() + compute_jittered_interval(float(snipe_s), rng=self.rng)
@@ -604,6 +738,8 @@ class TieredScheduler:
             "heartbeat",
             {
                 "paused": self.paused,
+                "user_paused": self._user_paused,
+                "gate_paused": self.gate_paused,
                 "next_snipe_poll_at": self.next_snipe_poll_at,
                 "snipe_poll_seconds": snipe_s,
                 "ts": int(time.time()),
@@ -734,6 +870,8 @@ class TieredScheduler:
             snipe_s, special_low_s, _, _, regular_s = await self._get_poll_intervals(sess)
             return {
                 "paused": self.paused,
+                "user_paused": self._user_paused,
+                "gate_paused": self.gate_paused,
                 "next_snipe_poll_at": self.next_snipe_poll_at,
                 "snipe_poll_seconds": snipe_s,
                 "special_low_poll_seconds": special_low_s,
@@ -752,6 +890,7 @@ class TieredScheduler:
     async def start(self) -> None:
         if self._running:
             return
+        await self.sync_pause_from_db()
         await self.session_guard.sync_from_db()
         if self.session_guard.is_circuit_open:
             self._gate_paused = True
@@ -767,6 +906,7 @@ class TieredScheduler:
 
     async def stop(self) -> None:
         self._running = False
+        self._snipe_wake.set()
         tasks = list(self._tasks)
         self._tasks.clear()
         for t in tasks:
@@ -782,6 +922,8 @@ class TieredScheduler:
                     "heartbeat",
                     {
                         "paused": self.paused,
+                        "user_paused": self._user_paused,
+                        "gate_paused": self.gate_paused,
                         "next_snipe_poll_at": self.next_snipe_poll_at,
                         "ts": int(time.time()),
                     },
@@ -803,7 +945,11 @@ class TieredScheduler:
                 )
                 self.recorded_cycle_intervals.append(wait_s)
                 self.next_snipe_poll_at = int(time.time() + wait_s)
-                await asyncio.sleep(wait_s)
+                self._snipe_wake.clear()
+                try:
+                    await asyncio.wait_for(self._snipe_wake.wait(), timeout=wait_s)
+                except TimeoutError:
+                    pass
                 if not self._running:
                     break
                 if not self.paused:

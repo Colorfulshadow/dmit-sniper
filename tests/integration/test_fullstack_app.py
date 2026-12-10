@@ -340,3 +340,52 @@ async def test_fullstack_create_app_lifespan_spa_and_end_to_end_journey(
         imp = client.post("/api/v1/backup/import", json=exported)
         assert imp.status_code == 200
         assert imp.json()["ok"] is True
+
+        # 10. Global Monitoring Pause / Resume API + Persistence across restarts (Issue #1)
+        pause_resp = client.post("/api/v1/scheduler/pause")
+        assert pause_resp.status_code == 200
+        pause_body = pause_resp.json()
+        assert pause_body["ok"] is True
+        assert pause_body["paused"] is True
+        assert pause_body["user_paused"] is True
+        assert pause_body["gate_paused"] is False
+
+        sched_status = client.get("/api/v1/scheduler/status").json()
+        assert sched_status["paused"] is True
+        assert sched_status["user_paused"] is True
+
+        dash_paused = client.get("/api/v1/dashboard").json()
+        assert dash_paused["scheduler"]["paused"] is True
+        assert dash_paused["scheduler"]["user_paused"] is True
+        assert any("已手动暂停全局自动监控轮询" in e["title"] for e in dash_paused["recent_events"])
+
+        # Verify paused scheduler executes 0 automated probes while preserving rules
+        sched_instance = app.state.scheduler
+        assert await sched_instance.run_snipe_cycle() == []
+        assert (await sched_instance.frontier_explorer.explore_fast_slice())["skipped"] is True
+        assert (await sched_instance.announcement_extractor.poll_announcements())["skipped"] is True
+        assert (await sched_instance.run_catalog_cycle())["skipped"] is True
+
+    # Verify pause state persists across application restart against the same DATA_DIR
+    restarted_app = create_app(cfg, browser_engine=fake_browser)
+    with TestClient(restarted_app) as client2:
+        login2 = client2.post(
+            "/api/v1/auth/login",
+            json={"username": "admin", "password": "FullStackPassword!2026"},
+        )
+        assert login2.status_code == 200
+        dash_after_restart = client2.get("/api/v1/dashboard").json()
+        assert dash_after_restart["scheduler"]["paused"] is True
+        assert dash_after_restart["scheduler"]["user_paused"] is True
+
+        resume_resp = client2.post("/api/v1/scheduler/resume")
+        assert resume_resp.status_code == 200
+        resume_body = resume_resp.json()
+        assert resume_body["ok"] is True
+        assert resume_body["paused"] is False
+        assert resume_body["user_paused"] is False
+
+        dash_resumed = client2.get("/api/v1/dashboard").json()
+        assert dash_resumed["scheduler"]["paused"] is False
+        assert dash_resumed["scheduler"]["user_paused"] is False
+        assert any("已恢复全局自动监控轮询" in e["title"] for e in dash_resumed["recent_events"])

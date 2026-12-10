@@ -9,6 +9,8 @@ import {
   Crosshair,
   Eye,
   Moon,
+  Pause,
+  Play,
   Plus,
   Radar,
   Search,
@@ -44,6 +46,8 @@ export function CommandPalette({
   onOpenBatchAdd,
   onOpenFrontier,
   onVerifyBrowser,
+  schedulerPaused = false,
+  onToggleSchedulerPause,
 }: {
   open: boolean;
   onClose: () => void;
@@ -54,6 +58,8 @@ export function CommandPalette({
   onOpenBatchAdd: (initialText?: string) => void;
   onOpenFrontier: () => void;
   onVerifyBrowser: () => void;
+  schedulerPaused?: boolean;
+  onToggleSchedulerPause?: () => void;
 }) {
   const [query, setQuery] = useState('');
   const [selectedIndex, setSelectedIndex] = useState(0);
@@ -226,6 +232,29 @@ export function CommandPalette({
           navigate('/settings');
         },
       },
+      ...(onToggleSchedulerPause
+        ? [
+            {
+              id: 'op-toggle-scheduler-pause',
+              group: '快捷操作',
+              label: schedulerPaused
+                ? '恢复全局后台自动监控轮询'
+                : '暂停全局后台自动监控轮询（防 CF 门禁）',
+              subtitle: schedulerPaused
+                ? '重新启动后台分级探测与未开放连号前向嗅探'
+                : '停止后台定时请求 DMIT，无需停止 Docker 容器，完整保留所有规则配置',
+              icon: schedulerPaused ? (
+                <Play className="w-4 h-4 text-[var(--emerald-fg)]" />
+              ) : (
+                <Pause className="w-4 h-4 text-[var(--amber-fg)]" />
+              ),
+              onSelect: () => {
+                onClose();
+                onToggleSchedulerPause();
+              },
+            },
+          ]
+        : []),
       {
         id: 'op-batch',
         group: '快捷操作',
@@ -292,6 +321,8 @@ export function CommandPalette({
     onOpenBatchAdd,
     onOpenFrontier,
     onVerifyBrowser,
+    schedulerPaused,
+    onToggleSchedulerPause,
     navigate,
     toggleTheme,
   ]);

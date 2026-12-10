@@ -48,11 +48,21 @@ export interface BrowserStatus {
 
 export interface SchedulerStatus {
   paused: boolean;
+  user_paused?: boolean;
+  gate_paused?: boolean;
   next_snipe_poll_at: number | string | null;
   snipe_poll_seconds: number;
+  special_low_poll_seconds?: number;
+  regular_poll_seconds?: number;
   active_snipe_pids_count: number;
   active_watchlist_pids_count: number;
+  active_regular_pids_count?: number;
   in_stock_special_count: number;
+}
+
+export interface SchedulerToggleResponse extends SchedulerStatus {
+  ok: boolean;
+  scheduler: SchedulerStatus;
 }
 
 export interface LimitsStatus {

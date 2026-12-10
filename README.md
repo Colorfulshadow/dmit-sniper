@@ -64,7 +64,7 @@ docker compose logs -f
 - `/probe <PID或购买链接>`：立即插队（`priority=1`）驱动 `nodriver` 直连探测库存、账期与性价比评分；
 - `/watch <PID>`：一键加入 `cart.php` 高频补货提醒池；
 - `/snipe <PID> <最高预算USD> [账期]`：创建并激活指定预算上限的自动抢购任务（如 `/snipe 186 55.00 annually`）；
-- `/pause <PID|all>`：紧急暂停单个或全部自动抢购规则；
+- `/pause [monitor|all|<PID>]` 与 `/resume [monitor|all|<PID>]`：一键暂停或恢复全局后台监控轮询（防日常空跑触发 CF 门禁，无需停止容器；Web 控制台顶部守护栏亦内置一键「暂停监控 / 恢复监控」持久化按钮）；
 - **转发链接秒级识别**：直接将群友分享的含 `dmit.io/cart.php?a=add&pid=XXX` 消息转发给机器人，自动触发直连探测并附带 `[🔔 加入盯盘]`、`[⚡ 按参考价+5%自动抢购]`、`[🌐 打开购买页]` 内联按钮。
 
 ### 4.2 入站 Webhook 触发接口（iOS 快捷指令 / 自动化联动）

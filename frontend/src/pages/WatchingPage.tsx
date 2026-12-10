@@ -6,6 +6,8 @@ import {
   Compass,
   ExternalLink,
   Eye,
+  Pause,
+  Play,
   Plus,
   Radar,
   Settings2,
@@ -74,6 +76,9 @@ export function WatchingPage() {
     unwatchProductDirect,
     probingPids,
     watchingPendingPids,
+    schedulerPaused,
+    togglingSchedulerPause,
+    toggleSchedulerPause,
   } = useGlobalActions();
   const { pulsingPids } = useSseStatus();
   const confirm = useConfirm();
@@ -243,6 +248,26 @@ export function WatchingPage() {
           >
             <Plus className="w-3.5 h-3.5" />
             一键加入高频监控
+          </Button>
+          <Button
+            type="button"
+            variant={schedulerPaused ? 'emerald' : 'outline'}
+            size="md"
+            loading={togglingSchedulerPause}
+            onClick={() => void toggleSchedulerPause()}
+            className="shrink-0"
+          >
+            {schedulerPaused ? (
+              <>
+                <Play className="w-3.5 h-3.5" />
+                恢复监控
+              </>
+            ) : (
+              <>
+                <Pause className="w-3.5 h-3.5 text-[var(--amber-fg)]" />
+                暂停监控
+              </>
+            )}
           </Button>
         </form>
       </div>

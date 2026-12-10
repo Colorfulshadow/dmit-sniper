@@ -95,7 +95,12 @@ export function SseSyncProvider({
           : payload;
 
       if (eventType === 'heartbeat') {
-        if (data.next_snipe_poll_at !== undefined || data.paused !== undefined) {
+        if (
+          data.next_snipe_poll_at !== undefined ||
+          data.paused !== undefined ||
+          data.user_paused !== undefined ||
+          data.gate_paused !== undefined
+        ) {
           queryClient.setQueryData<DashboardResponse>(['dashboard'], (old) => {
             if (!old) return old;
             return {
@@ -106,6 +111,12 @@ export function SseSyncProvider({
                   ? { next_snipe_poll_at: data.next_snipe_poll_at as number | string | null }
                   : {}),
                 ...(data.paused !== undefined ? { paused: Boolean(data.paused) } : {}),
+                ...(data.user_paused !== undefined
+                  ? { user_paused: Boolean(data.user_paused) }
+                  : {}),
+                ...(data.gate_paused !== undefined
+                  ? { gate_paused: Boolean(data.gate_paused) }
+                  : {}),
               },
             };
           });

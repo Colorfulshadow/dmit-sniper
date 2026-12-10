@@ -121,6 +121,7 @@ class Settings(BaseSettings):
     )
 
     # 分级探测调度与前向嗅探（四级错峰防稀释 + 防 WAF 拟人低频节流）
+    SCHEDULER_PAUSED: bool = False
     SNIPE_POLL_SECONDS: int = Field(default=60, ge=15)
     WATCHLIST_POLL_SECONDS: int = Field(default=1800, ge=15)
     SPECIAL_LOW_POLL_SECONDS: int = Field(default=1800, ge=15)

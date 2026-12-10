@@ -1,6 +1,6 @@
 [project]
 name = "dmit-sniper"
-version = "1.1.0"
+version = "1.2.0"
 description = "Cross-platform DMIT special PID real-time restock monitor, frontier discovery, and automated sniping console"
 readme = "README.md"
 license = { file = "LICENSE" }

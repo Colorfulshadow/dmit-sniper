@@ -786,6 +786,48 @@ async def test_telegram_bot_whitelist_forwarded_link_and_m3_rest_apis(
         assert cb_res["handled"] is True
         assert cb_res["order_id"] is not None
 
+        # 3b. Telegram /pause & /resume global monitoring commands (Issue #1)
+        pause_cmd_res = await bot.handle_update(
+            {
+                "update_id": 4,
+                "message": {
+                    "from": {"id": 777001},
+                    "chat": {"id": 777001},
+                    "text": "/pause",
+                },
+            }
+        )
+        assert pause_cmd_res["handled"] is True
+        assert pause_cmd_res["command"] == "pause"
+        assert "已暂停全局后台自动监控轮询" in tg_outbox[-1][1]["text"]
+
+        status_paused_res = await bot.handle_update(
+            {
+                "update_id": 5,
+                "message": {
+                    "from": {"id": 777001},
+                    "chat": {"id": 777001},
+                    "text": "/status",
+                },
+            }
+        )
+        assert status_paused_res["handled"] is True
+        assert "已手动暂停" in tg_outbox[-1][1]["text"]
+
+        resume_cmd_res = await bot.handle_update(
+            {
+                "update_id": 6,
+                "message": {
+                    "from": {"id": 777001},
+                    "chat": {"id": 777001},
+                    "text": "/resume",
+                },
+            }
+        )
+        assert resume_cmd_res["handled"] is True
+        assert resume_cmd_res["command"] == "resume"
+        assert "已恢复全局后台自动监控轮询" in tg_outbox[-1][1]["text"]
+
         # 4. Verify M3 REST APIs (orders, reset, events, masked settings, backup export/import, inbound trigger)
         api_app = FastAPI()
         install_error_handlers(api_app)

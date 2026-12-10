@@ -556,6 +556,7 @@ async def seed_database(
         ("admin_password_hash", "auth", hash_password(settings.ADMIN_PASSWORD), False),
         ("feed_token", "auth", secrets.token_urlsafe(24), True),
         # Scheduler
+        ("SCHEDULER_PAUSED", "scheduler", _bool_str(settings.SCHEDULER_PAUSED), False),
         ("SNIPE_POLL_SECONDS", "scheduler", str(settings.SNIPE_POLL_SECONDS), False),
         ("WATCHLIST_POLL_SECONDS", "scheduler", str(settings.WATCHLIST_POLL_SECONDS), False),
         (

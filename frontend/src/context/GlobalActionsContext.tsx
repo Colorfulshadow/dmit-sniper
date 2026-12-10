@@ -31,6 +31,9 @@ export interface GlobalActionsContextValue {
   ) => Promise<boolean>;
   probingPids: Record<number, boolean>;
   watchingPendingPids: Record<number, boolean>;
+  schedulerPaused: boolean;
+  togglingSchedulerPause: boolean;
+  toggleSchedulerPause: () => Promise<void>;
 }
 
 export const GlobalActionsContext = createContext<GlobalActionsContextValue>({
@@ -45,6 +48,9 @@ export const GlobalActionsContext = createContext<GlobalActionsContextValue>({
   unwatchProductDirect: async () => false,
   probingPids: {},
   watchingPendingPids: {},
+  schedulerPaused: false,
+  togglingSchedulerPause: false,
+  toggleSchedulerPause: async () => {},
 });
 
 export function useGlobalActions() {
