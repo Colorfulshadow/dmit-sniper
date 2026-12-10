@@ -2,13 +2,47 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+import asyncio
+from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
+import nodriver.core.browser as _uc_browser
 import pytest
 
 from backend.config import Settings
 from backend.core.security import SecretManager
 from backend.infra.db import DatabaseManager, run_startup_migrations, seed_database
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _extend_nodriver_startup_connect_window() -> Iterator[None]:
+    """Give nodriver enough time to connect to Chrome/Chromium on cold 2-vCPU CI runners.
+
+    On Linux, ECONNREFUSED returns in <0.1ms so nodriver's default 5 x 0.5s loop gives
+    Chrome only ~2.75s to initialize a brand-new profile and bind DevTools HTTP.
+    Retrying transient `/json/version` refusals inside `HTTPApi.get` adds zero delay
+    when Chrome starts promptly while allowing up to ~15s on busy CI VMs.
+    """
+    orig_get = _uc_browser.HTTPApi.get
+
+    async def _resilient_get(self: _uc_browser.HTTPApi, endpoint: str) -> object:
+        if endpoint != "version":
+            return await orig_get(self, endpoint)
+        last_exc: Exception | None = None
+        for attempt in range(6):
+            try:
+                return await orig_get(self, endpoint)
+            except Exception as exc:
+                last_exc = exc
+                if attempt < 5:
+                    await asyncio.sleep(0.4)
+        assert last_exc is not None
+        raise last_exc
+
+    _uc_browser.HTTPApi.get = _resilient_get  # type: ignore[method-assign]
+    try:
+        yield
+    finally:
+        _uc_browser.HTTPApi.get = orig_get  # type: ignore[method-assign]
 
 
 @pytest.fixture

@@ -10,6 +10,9 @@ on:
 permissions:
   contents: read
 
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
@@ -49,78 +52,10 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  test:
-    name: Test Suite (${{ matrix.os }})
-    needs: frontend
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        os:
-          - ubuntu-latest
-          - windows-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Download compiled frontend dist
-        uses: actions/download-artifact@v4
-        with:
-          name: frontend-dist
-          path: frontend/dist
-
-      - name: Setup uv
-        uses: astral-sh/setup-uv@v5
-        with:
-          enable-cache: true
-          cache-dependency-glob: "uv.lock"
-
-      - name: Install Python 3.13 & sync dependencies
-        shell: bash
-        run: |
-          uv python install 3.13
-          uv lock --check
-          uv sync --frozen --python 3.13
-
-      - name: Prepare Linux Xvfb & Chrome environment
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends xvfb fonts-noto-cjk
-          if ! command -v google-chrome >/dev/null 2>&1 && ! command -v chromium >/dev/null 2>&1; then
-            sudo apt-get install -y --no-install-recommends chromium
-          fi
-          if [ ! -x /usr/bin/chromium ] && command -v google-chrome >/dev/null 2>&1; then
-            sudo ln -sf "$(command -v google-chrome)" /usr/bin/chromium
-          fi
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
-          sudo touch /.dockerenv
-
-      - name: Run L1 Unit & L3 Integration Tests
-        run: uv run pytest tests/unit tests/integration -v --tb=short
-
-      - name: Run L2 & L4 Real-Browser E2E Tests (Linux Xvfb)
-        if: runner.os == 'Linux'
-        run: |
-          xvfb-run -a -s "-screen 0 1920x1080x24 -nolisten tcp" uv run pytest tests/e2e/test_browser_engine.py -v --tb=short
-          xvfb-run -a -s "-screen 0 1920x1080x24 -nolisten tcp" uv run pytest tests/e2e/test_whmcs_snipe.py -v --tb=short
-          xvfb-run -a -s "-screen 0 1920x1080x24 -nolisten tcp" uv run pytest tests/e2e/test_l4_frontend_smoke.py -v --tb=short
-
-      - name: Run L2 & L4 Real-Browser E2E Tests (Windows)
-        if: runner.os == 'Windows'
-        run: |
-          uv run pytest tests/e2e/test_browser_engine.py -v --tb=short
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          uv run pytest tests/e2e/test_whmcs_snipe.py -v --tb=short
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          uv run pytest tests/e2e/test_l4_frontend_smoke.py -v --tb=short
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-  docker-smoke:
-    name: Docker Build & Container Health Smoke
+  linux-docker:
+    name: Linux Docker Build, Smoke & Full Test Suite
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -137,7 +72,7 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Start container & verify /health and SPA hosting
+      - name: Container /health & SPA hosting smoke test
         run: |
           docker run -d \
             --name dmit-sniper-smoke \
@@ -169,7 +104,78 @@ jobs:
 
           spa_html="$(curl -fsS http://127.0.0.1:8090/)"
           echo "${spa_html}" | grep -qi "<!doctype html"
+          docker rm -f dmit-sniper-smoke >/dev/null 2>&1 || true
 
-      - name: Cleanup smoke container
+      - name: Run L1-L4 Full Test Suite inside Linux Docker (Chromium + Xvfb)
+        run: |
+          docker run --rm \
+            --init \
+            --shm-size=1g \
+            --user 0:0 \
+            -v "${GITHUB_WORKSPACE}/tests:/app/tests:ro" \
+            -v "${GITHUB_WORKSPACE}/data:/app/data:ro" \
+            --entrypoint /bin/bash \
+            dmit-sniper:ci \
+            -c '
+              set -euo pipefail
+              uv sync --frozen --no-install-project
+              chmod -R a+rX /app/.venv
+
+              rm -f /tmp/.X99-lock /tmp/.X11-unix/X99
+              Xvfb :99 -screen 0 1920x1080x24 -ac -nolisten tcp &
+              for _ in $(seq 1 50); do
+                [ -S /tmp/.X11-unix/X99 ] && break
+                sleep 0.1
+              done
+
+              run_pytest() {
+                su -s /bin/bash console -c "env -u DATA_DIR -u BROWSER_USER_DATA_DIR DISPLAY=:99 HOME=/home/console PATH=/app/.venv/bin:\$PATH BROWSER_EXECUTABLE_PATH=/usr/bin/chromium pytest $* -v --tb=short -o cache_dir=/tmp/pytest_cache"
+              }
+
+              run_pytest tests/unit tests/integration
+              run_pytest tests/e2e/test_browser_engine.py
+              run_pytest tests/e2e/test_whmcs_snipe.py
+              run_pytest tests/e2e/test_l4_frontend_smoke.py
+            '
+
+      - name: Cleanup smoke container on failure
         if: always()
         run: docker rm -f dmit-sniper-smoke >/dev/null 2>&1 || true
+
+  windows:
+    name: Windows Full Test Suite
+    needs: frontend
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download compiled frontend dist
+        uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend/dist
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: Install Python 3.13 & sync dependencies
+        shell: bash
+        run: |
+          uv python install 3.13
+          uv lock --check
+          uv sync --frozen --python 3.13
+
+      - name: Run L1 Unit & L3 Integration Tests
+        run: uv run pytest tests/unit tests/integration -v --tb=short
+
+      - name: Run L2 & L4 Real-Browser E2E Tests (Windows Chrome)
+        shell: bash
+        run: |
+          uv run pytest tests/e2e/test_browser_engine.py -v --tb=short
+          uv run pytest tests/e2e/test_whmcs_snipe.py -v --tb=short
+          uv run pytest tests/e2e/test_l4_frontend_smoke.py -v --tb=short

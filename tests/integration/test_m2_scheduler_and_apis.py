@@ -463,9 +463,13 @@ async def test_cooldown_auto_recovery_and_intensive_query_throttle_protection(
     # Now transient Cloudflare block clears naturally -> 2nd cooldown probe auto-recovers & resumes polling!
     fake_browser.gated = False
     fake_browser.logged_in = True
-    deadline = time.monotonic() + 1.0
+    deadline = time.monotonic() + 3.0
     while guard.is_circuit_open and time.monotonic() < deadline:
         await asyncio.sleep(0.02)
+    # Wait for verify_and_recover() to finish committing 'healthy' & recovery event to SQLite
+    async with guard._verify_lock:
+        pass
+    await guard.stop()
 
     assert guard.is_circuit_open is False
     assert scheduler.paused is False
