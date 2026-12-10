@@ -56,6 +56,10 @@ jobs:
           fetch-depth: 0
           fetch-tags: true
 
+      - name: Setup uv
+        if: github.event_name == 'workflow_dispatch'
+        uses: astral-sh/setup-uv@v5
+
       - name: Resolve release version & create git tag if needed
         id: resolve
         env:
@@ -201,8 +205,10 @@ jobs:
               )
           PY
 
+            uv lock --offline || uv lock
+
             if ! git diff --quiet; then
-              git add pyproject.toml backend/__init__.py frontend/package.json compose.yaml
+              git add pyproject.toml uv.lock backend/__init__.py frontend/package.json compose.yaml
               git commit -m "chore(release): ${tag} [skip ci]"
               if [ "${REF_TYPE}" = "branch" ]; then
                 git push origin "HEAD:${REF_NAME}" || echo "Branch push skipped (protected branch); tagging commit directly."
