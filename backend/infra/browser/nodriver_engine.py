@@ -596,6 +596,9 @@ class NodriverBrowserEngine:
                     child_procs[holder.pid] = holder
 
             subproc = getattr(browser, "_process", None) if browser is not None else None
+            # Share the grace period across the entire Chromium process tree. The
+            # network service can still be writing the profile after the parent exits.
+            graceful_deadline = time.monotonic() + 2.0
 
             if browser is not None:
                 try:
@@ -625,50 +628,38 @@ class NodriverBrowserEngine:
                 except Exception:
                     pass
 
-            # 2. Let main browser process exit cleanly (up to 0.9s) to flush profile SQLite files
-            if root_proc is not None:
-                _, root_alive = await asyncio.to_thread(
-                    psutil.wait_procs,
-                    [root_proc],
-                    0.9,
+            # Let asyncio reap its own subprocess before falling back to psutil.
+            if subproc is not None and subproc.returncode is None:
+                try:
+                    await asyncio.wait_for(
+                        subproc.wait(), max(0.0, graceful_deadline - time.monotonic())
+                    )
+                except TimeoutError:
+                    pass
+
+            processes = list(child_procs.values())
+            if root_proc is not None and (subproc is None or subproc.returncode is None):
+                processes.append(root_proc)
+            if processes:
+                _, remaining = await asyncio.to_thread(
+                    psutil.wait_procs, processes, max(0.0, graceful_deadline - time.monotonic())
                 )
-                for p in root_alive:
+                if remaining:
+                    logger.warning("Forcing shutdown of %d remaining browser process(es)", len(remaining))
+                for p in remaining:
                     try:
                         p.terminate()
                     except psutil.Error:
                         pass
-                if root_alive:
-                    _, root_still = await asyncio.to_thread(
-                        psutil.wait_procs,
-                        root_alive,
-                        0.25,
-                    )
-                    for p in root_still:
+                if remaining:
+                    _, still_alive = await asyncio.to_thread(psutil.wait_procs, remaining, 0.25)
+                    for p in still_alive:
                         try:
                             p.kill()
                         except psutil.Error:
                             pass
-
-            # 3. Immediately reap any lingering helper/crashpad child processes
-            alive_children = [p for p in child_procs.values() if p.is_running()]
-            if alive_children:
-                for p in alive_children:
-                    try:
-                        p.terminate()
-                    except psutil.Error:
-                        pass
-                _, still_alive = await asyncio.to_thread(
-                    psutil.wait_procs,
-                    alive_children,
-                    0.3,
-                )
-                for p in still_alive:
-                    try:
-                        p.kill()
-                    except psutil.Error:
-                        pass
-                if still_alive:
-                    await asyncio.to_thread(psutil.wait_procs, still_alive, 0.2)
+                    if still_alive:
+                        await asyncio.to_thread(psutil.wait_procs, still_alive, 0.2)
 
             if subproc is not None and getattr(subproc, "returncode", 0) is None:
                 try:
