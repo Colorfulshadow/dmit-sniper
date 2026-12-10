@@ -13,6 +13,8 @@ import sys
 import time
 from typing import Any, Literal
 
+import cv2
+import numpy as np
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.config import Settings
