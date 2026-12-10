@@ -118,6 +118,7 @@ jobs:
             dmit-sniper:ci \
             -c '
               set -euo pipefail
+              rm -f /etc/chromium.d/default-flags 2>/dev/null || true
               uv sync --frozen --no-install-project
               chmod -R a+rX /app/.venv
 

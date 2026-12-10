@@ -419,10 +419,12 @@ async def test_l4_frontend_real_browser_dual_theme_responsive_and_sse_live_updat
             )
             assert verify_resp.status_code == 200, verify_resp.text
 
-            # 2. Launch real UI client nodriver & attach CDP error + network origin monitors
+            # 2. Launch real UI client nodriver, clear any distro default startup page, & attach CDP monitors
             await ui_browser.start()
             raw_browser = await ui_browser._ensure_started()
             tab = await ui_browser._get_primary_tab(raw_browser)
+            await tab.get("about:blank")
+            await asyncio.sleep(0.15)
 
             await tab.send(uc.cdp.network.enable())
             await tab.send(uc.cdp.runtime.enable())
