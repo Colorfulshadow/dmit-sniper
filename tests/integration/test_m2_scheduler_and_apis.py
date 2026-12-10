@@ -355,12 +355,12 @@ async def test_gate_circuit_breaker_halts_polling_immediately_and_recovers(
     # 2nd strike (e.g. 10s passive re-verify still hits gate): transitions to 'challenge_gated' and emits alert!
     guard: SessionGuard = m2_env["guard"]
     inspect = AsyncMock(wraps=fake_browser.inspect_account)
-    interact = AsyncMock()
+    interact = AsyncMock(return_value={"clicked": False})
     monkeypatch.setattr(fake_browser, "inspect_account", inspect)
     monkeypatch.setattr(fake_browser, "run_exclusive_checkout", interact)
     await guard.verify_and_recover(auto_probe=True)
     inspect.assert_awaited_once_with()
-    interact.assert_not_awaited()
+    interact.assert_awaited_once()
 
     async with db.session() as session:
         b_state = await BrowserSessionRepository(session).get_state()
