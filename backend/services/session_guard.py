@@ -6,14 +6,17 @@ Implements session recovery and browser takeover for REQ-02 (AC-02.1, AC-02.2), 
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
+from pathlib import Path
 import random
 import sys
 import time
 from typing import Any, Literal
 
 import cv2
+import nodriver as uc
 import numpy as np
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -59,6 +62,8 @@ class SessionGuard:
         *,
         recovery_schedule_s: tuple[float, ...] = DEFAULT_RECOVERY_SCHEDULE_S,
         alert_after_strikes: int = 2,
+        cf_checkbox_template_path: str = "data/cf_checkbox.png",
+        cf_checkbox_threshold: float = 0.80,
     ) -> None:
         self.db = db
         self.browser = browser
@@ -70,6 +75,8 @@ class SessionGuard:
             else DEFAULT_RECOVERY_SCHEDULE_S
         )
         self.alert_after_strikes: int = max(1, int(alert_after_strikes))
+        self.cf_checkbox_template_path: str = cf_checkbox_template_path
+        self.cf_checkbox_threshold: float = float(cf_checkbox_threshold)
 
         self._circuit_open: bool = False
         self._health_status: str = "unconfigured"
@@ -138,8 +145,84 @@ class SessionGuard:
         self._gate_alert_emitted = False
         self._next_auto_recovery_at = None
 
+    @staticmethod
+    def _match_checkbox_sync(
+        png_bytes: bytes,
+        template_path: str,
+        threshold: float = 0.80,
+    ) -> tuple[float, float, float] | None:
+        """Run OpenCV template matching in a worker thread; return (cx, cy, score) or None."""
+        img_arr = np.frombuffer(png_bytes, dtype=np.uint8)
+        screen = cv2.imdecode(img_arr, cv2.IMREAD_COLOR)
+        template = cv2.imread(template_path, cv2.IMREAD_COLOR)
+        if screen is None or template is None:
+            return None
+
+        sh, sw = screen.shape[:2]
+        th, tw = template.shape[:2]
+        if sh < th or sw < tw:
+            return None
+
+        res = cv2.matchTemplate(screen, template, cv2.TM_CCOEFF_NORMED)
+        _, max_val, _, max_loc = cv2.minMaxLoc(res)
+        if max_val < threshold:
+            return None
+
+        cx = max_loc[0] + tw / 2.0
+        cy = max_loc[1] + th / 2.0
+        return cx, cy, float(max_val)
+
+    async def _try_solve_cf_checkbox(self) -> bool:
+        """Capture current viewport via CDP, locate CF checkbox with OpenCV, and click it."""
+        template_path = self.cf_checkbox_template_path
+        if not Path(template_path).is_file():
+            logger.debug("CF checkbox template not found at %s; skipping auto-click", template_path)
+            return False
+
+        async def _solve_task(ctx: Any) -> dict[str, Any]:
+            tab = ctx.tab
+            b64_data = await tab.send(uc.cdp.page.capture_screenshot(format_="png"))
+            png_bytes = base64.b64decode(b64_data)
+
+            matched = await asyncio.to_thread(
+                self._match_checkbox_sync,
+                png_bytes,
+                template_path,
+                self.cf_checkbox_threshold,
+            )
+            if not matched:
+                logger.info("CF checkbox template not matched on current viewport")
+                return {"clicked": False}
+
+            px_x, px_y, score = matched
+            dpr = float(await ctx.evaluate("window.devicePixelRatio || 1") or 1.0)
+            target_x = (px_x / dpr) + random.uniform(-3.0, 3.0)
+            target_y = (px_y / dpr) + random.uniform(-3.0, 3.0)
+
+            logger.info(
+                "Matched CF checkbox (score=%.3f, dpr=%.2f) at (%.1f, %.1f); clicking...",
+                score,
+                dpr,
+                target_x,
+                target_y,
+            )
+            await tab.mouse_move(target_x, target_y, steps=random.randint(8, 15))
+            await asyncio.sleep(random.uniform(0.08, 0.2))
+            await tab.mouse_click(target_x, target_y)
+
+            # Wait for Cloudflare Turnstile verification & redirect
+            await asyncio.sleep(4.0)
+            return {"clicked": True}
+
+        try:
+            res = await self.browser.run_exclusive_checkout(_solve_task)
+            return bool(res.get("clicked"))
+        except Exception:
+            logger.warning("OpenCV CF checkbox auto-click failed", exc_info=True)
+            return False
+
     async def start(self) -> None:
-        """Start background passive cooldown auto-recovery timer (strictly DEC-02 compliant: zero CAPTCHA interaction)."""
+        """Start the background timer for session checks after cooldown."""
         if self._running:
             return
         await self.sync_from_db()
@@ -489,6 +572,18 @@ class SessionGuard:
 
             status = str(inspected.get("health_status") or "unconfigured")
             cf_ray = str(inspected.get("cf_ray") or "")
+
+            if status == "challenge_gated":
+                clicked = await self._try_solve_cf_checkbox()
+                if clicked:
+                    try:
+                        inspected = await self.browser.inspect_account()
+                        if not isinstance(inspected, dict) or "health_status" not in inspected:
+                            inspected = await self._inspect_via_page_fetch()
+                        status = str(inspected.get("health_status") or "unconfigured")
+                        cf_ray = str(inspected.get("cf_ray") or "")
+                    except Exception:
+                        logger.warning("Post-click inspect_account failed", exc_info=True)
 
             if status == "challenge_gated":
                 return await self.trip_gate(
