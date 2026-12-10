@@ -16,6 +16,7 @@ import re
 import threading
 import time
 from typing import Any
+from unittest.mock import AsyncMock
 import xml.etree.ElementTree as ET
 
 from fastapi import Depends, FastAPI
@@ -300,7 +301,7 @@ async def m2_env(tmp_path: Path) -> AsyncIterator[dict[str, Any]]:
 
 
 async def test_gate_circuit_breaker_halts_polling_immediately_and_recovers(
-    m2_env: dict[str, Any],
+    m2_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     scheduler: TieredScheduler = m2_env["scheduler"]
     fake_browser: FakeWhmcsBrowserAdapter = m2_env["browser"]
@@ -353,7 +354,13 @@ async def test_gate_circuit_breaker_halts_polling_immediately_and_recovers(
 
     # 2nd strike (e.g. 10s passive re-verify still hits gate): transitions to 'challenge_gated' and emits alert!
     guard: SessionGuard = m2_env["guard"]
+    inspect = AsyncMock(wraps=fake_browser.inspect_account)
+    interact = AsyncMock()
+    monkeypatch.setattr(fake_browser, "inspect_account", inspect)
+    monkeypatch.setattr(fake_browser, "run_exclusive_checkout", interact)
     await guard.verify_and_recover(auto_probe=True)
+    inspect.assert_awaited_once_with()
+    interact.assert_not_awaited()
 
     async with db.session() as session:
         b_state = await BrowserSessionRepository(session).get_state()

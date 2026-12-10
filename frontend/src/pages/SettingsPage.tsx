@@ -782,7 +782,7 @@ export function SettingsPage() {
         <div className="px-3.5 py-2.5 rounded-lg bg-surface-subtle/70 border border-border-subtle text-xs text-fg-muted flex items-start gap-2 leading-relaxed num-tabular">
           <ShieldCheck className="w-4 h-4 text-[var(--emerald-fg)] shrink-0 mt-0.5" />
           <span>
-            合规与两段式静默防误报机制：所有对 dmit.io 的请求 100% 经由同一持久化 Chrome Profile 发出（相邻请求随机间隔 4.5~8.5s），绝不使用 requests/httpx 直连，亦不含任何自动点击验证框代码。<strong>首次触发门禁静默冷却 10s 不报警，10s 后二次确认仍受阻才推送告警通知</strong>（随后按 60s → 180s → 300s → 600s 阶梯自动探活，您亦可随时在可见窗口手动完成后一键恢复）。
+            所有对 dmit.io 的请求均经由同一持久化 Chrome Profile 发出，相邻探测请求随机间隔 4.5~8.5s，不使用 requests/httpx 直连。<strong>首次遇到验证页时暂停轮询，10 秒后复检仍受阻才发送告警。</strong>此后按 60、180、300、600 秒的间隔复检，也可在可见窗口完成验证后立即恢复检测。
           </span>
         </div>
       </section>

@@ -7,7 +7,7 @@
 ## 1. 核心架构与合规安全红线（`DEC-01` ~ `DEC-06`）
 
 - **`DEC-01` · 特殊 PID 直连页第一真相源**：彻底摒弃依赖 `/pages/pricing` 判断特殊款的旧逻辑。所有内置经典种子款、自定义特殊 PID、命中高性价比规则候选款及连号前向嗅探新 PID 一律通过 `cart.php?a=add&pid=<PID>&language=english` 直连分级探测（精确识别 `in_stock` / `out_of_stock` / `not_found` / `gated` 四态）。
-- **`DEC-02` · 严守人机验证合规边界**：**绝不包含任何自动点击、破解或绕过 Cloudflare Turnstile / CAPTCHA 的代码**。系统依托 `nodriver` 原生 CDP + 持久化真实 Chrome/Chromium Profile（Linux 配合 `Xvfb` 有头虚拟屏幕）保持会话连续稳定；若偶发验证门禁或登录过期，**1 次响应内立即熔断暂停全部自动轮询**并推送告警，由本人在可见窗口手动完成后恢复。
+- **`DEC-02` · 浏览器会话与轮询恢复**。系统通过 `nodriver` 复用持久化 Chrome/Chromium Profile，Linux 下使用 `Xvfb` 提供虚拟显示。遇到安全验证时暂停轮询，复检仍受阻时推送告警。需要登录或验证时，可打开同一浏览器窗口处理，随后恢复轮询。
 - **`DEC-03` & `DEC-05` · 全异步单端口全栈架构**：后端采用 `Python 3.12+` + `FastAPI` + `SQLAlchemy 2.0 Async (SQLite WAL)`；前端采用 `React 19 + TypeScript + Tailwind CSS v4`（深浅双主题 + SSE 毫秒级局部增量同步），静态编译产物由 FastAPI 单端口托管，生产运行零 Node.js 进程开销。
 - **`DEC-04` · DMIT 访问通道唯一收口**：对 `dmit.io` 的全部页面探测与结账请求 **100% 走 `nodriver` 持久化浏览器实例**（支持本地回环代理桥透明转发带账密 HTTP/SOCKS5 上游代理），严禁 `requests`/`httpx` 直连 `dmit.io`。
 - **`DEC-06` · 敏感凭据静态加密与防重单硬熔断**：所有 Bot Token、Bark Key、Webhook URL、代理密码与入站触发令牌均经 `Fernet` 加密存入 SQLite；单规则默认 `max_orders = 1` 成交即停火，全局 24 小时默认最多自动成交 `1` 笔（`GLOBAL_DAILY_ORDER_LIMIT = 1`）；结账提交后若遇超时或重启一律转入 `needs_review`，**绝不自动重试二次提交**。

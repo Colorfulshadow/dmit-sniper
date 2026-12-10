@@ -1,6 +1,6 @@
 """SessionGuard: Cloudflare / login gate circuit breaker, account balance verifier, and takeover coordinator.
 
-Implements REQ-02 (AC-02.1, AC-02.2) & Q-01 without any CAPTCHA/Turnstile auto-bypass logic (DEC-02).
+Implements session recovery and browser takeover for REQ-02 (AC-02.1, AC-02.2), Q-01 and DEC-02.
 """
 
 from __future__ import annotations

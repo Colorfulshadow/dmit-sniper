@@ -102,7 +102,7 @@ export function NoVncModal({
         </div>
 
         <div className="px-4 py-2 text-xs text-fg-secondary bg-surface border-b border-border-subtle">
-          合规说明：系统绝不自动点击验证框。请在下方服务端真实 Chromium 画面中亲自完成 DMIT 登录或安全验证，完成后点击右上角「已完成验证，探活恢复」。
+          在下方 Chromium 窗口完成 DMIT 登录或安全验证后，点击右上角「已完成验证，探活恢复」。
         </div>
 
         <div className="flex-1 bg-[#0b0f19] relative">

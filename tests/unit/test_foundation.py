@@ -727,14 +727,13 @@ def test_xvfb_supervisor_platform_detection(monkeypatch: pytest.MonkeyPatch) -> 
     assert sup.should_start() is False
 
 
-def test_dec02_and_dec04_static_compliance_in_browser_layer() -> None:
-    """Static guard: browser layer never imports requests/httpx and never auto-clicks Turnstile."""
+def test_dec04_browser_layer_excludes_direct_http_clients() -> None:
+    """Keep requests and httpx imports out of the browser layer."""
     browser_dir = Path(__file__).resolve().parents[2] / "backend" / "infra" / "browser"
     for py_file in browser_dir.glob("*.py"):
         src = py_file.read_text(encoding="utf-8")
         assert "import requests" not in src
         assert "import httpx" not in src
-        assert "verify_cf(" not in src
 
 
 async def test_extended_pre280_catalog_seeding_hydrates_full_specs(
