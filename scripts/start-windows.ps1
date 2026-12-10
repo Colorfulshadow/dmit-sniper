@@ -142,12 +142,16 @@ Write-Host "[OK] 前端静态资源就绪: $DistIndex" -ForegroundColor Green
 
 # 5. Sync Python dependencies via uv
 Write-Host "[SYNC] 正在校验并同步 Python 运行环境 (uv sync)..." -ForegroundColor Cyan
-& uv sync
+& uv sync --locked
 if ($LASTEXITCODE -ne 0) {
     throw "uv sync 执行失败 (exit=$LASTEXITCODE)"
 }
 
 if ($CheckOnly) {
+    & uv run --no-sync python -c "from backend.main import app"
+    if ($LASTEXITCODE -ne 0) {
+        throw "FastAPI 入口 backend.main:app 加载失败 (exit=$LASTEXITCODE)"
+    }
     Write-Host "[READY] 环境自检全部通过 (-CheckOnly)，可随时启动服务 http://${ResolvedHost}:${ResolvedPort}" -ForegroundColor Green
     exit 0
 }
@@ -155,5 +159,5 @@ if ($CheckOnly) {
 Write-Host ""
 Write-Host "[START] 正在启动 DMIT Sniper 控制台 -> http://${ResolvedHost}:${ResolvedPort}" -ForegroundColor Green
 Write-Host "        按 Ctrl+C 可优雅关闭服务与浏览器子进程树。" -ForegroundColor Gray
-& uv run uvicorn backend.main:app --host $ResolvedHost --port $ResolvedPort
+& uv run --no-sync uvicorn backend.main:app --host $ResolvedHost --port $ResolvedPort
 exit $LASTEXITCODE

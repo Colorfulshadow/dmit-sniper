@@ -52,8 +52,7 @@ COPY scripts/entrypoint-linux.sh ./scripts/entrypoint-linux.sh
 
 RUN sed -i 's/\r$//' /app/scripts/entrypoint-linux.sh \
     && chmod 0755 /app/scripts/entrypoint-linux.sh \
-    && mkdir -p /data /data/chrome-profile /data/backups /app/secrets \
-    && chown -R console:console /app /data
+    && install -d -o console -g console /data /data/chrome-profile /data/backups /app/secrets
 
 ENV PATH="/app/.venv/bin:${PATH}" \
     DATA_DIR="/data" \
@@ -67,7 +66,12 @@ ENV PATH="/app/.venv/bin:${PATH}" \
     NOVNC_HOST="127.0.0.1" \
     NOVNC_PORT="6080"
 
+# Xvfb runs as console and expects its shared socket directory to be owned by root.
+RUN install -d -m 1777 /tmp/.X11-unix
+
 USER 10001:10001
+
+RUN python -c "from backend.main import app"
 
 # Strictly expose ONLY FastAPI port 8090 (5900/6080 stay internal on 127.0.0.1 behind admin auth)
 EXPOSE 8090
