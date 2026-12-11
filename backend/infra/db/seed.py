@@ -14,6 +14,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.config import Settings
 from backend.core.security import SecretManager, hash_password
+from backend.domain.valuation import (
+    extract_cycle_quotes,
+    score_product,
+    select_best_cycle,
+)
 from backend.infra.db.models import (
     BrowserSessionStateModel,
     PidFrontierStateModel,
@@ -370,6 +375,63 @@ async def seed_database(
 
     # 1. Seed 11 classic special PIDs (03-数据与接口.md §1.4)
     existing_rows = (await session.scalars(select(ProductModel))).all()
+    repaired_cycle_pids: list[int] = []
+    for row in existing_rows:
+        if not row.cycles_json or row.cycles_json == "{}":
+            continue
+        try:
+            stored_cycles = json.loads(row.cycles_json)
+        except Exception:
+            continue
+        if not isinstance(stored_cycles, dict) or not stored_cycles:
+            continue
+        re_entries: list[tuple[str | None, str]] = []
+        changed = False
+        for c_key, c_val in stored_cycles.items():
+            if not isinstance(c_val, dict):
+                continue
+            raw_lbl = str(c_val.get("raw_label") or "").strip()
+            if not raw_lbl:
+                continue
+            reparsed = extract_cycle_quotes([(str(c_key), raw_lbl)])
+            q = reparsed.get(str(c_key)) or next(iter(reparsed.values()), None)
+            if q is not None:
+                re_entries.append((q.cycle, raw_lbl))
+                if (
+                    str(q.order_usd) != str(c_val.get("order_usd"))
+                    or str(q.annual_usd) != str(c_val.get("annual_usd"))
+                ):
+                    changed = True
+        if changed and re_entries:
+            fresh_quotes = extract_cycle_quotes(re_entries)
+            if fresh_quotes:
+                best_q = select_best_cycle(fresh_quotes)
+                val_res = score_product(
+                    name=row.name,
+                    raw_specs=row.raw_specs,
+                    cycles=fresh_quotes,
+                    region_code=row.region_code,
+                    line_tier=row.line_tier,
+                )
+                row.cycles_json = json.dumps(
+                    {
+                        k: {
+                            "cycle": q.cycle,
+                            "raw_label": q.raw_label,
+                            "order_usd": str(q.order_usd),
+                            "annual_usd": str(q.annual_usd),
+                        }
+                        for k, q in fresh_quotes.items()
+                    },
+                    ensure_ascii=False,
+                )
+                if best_q is not None:
+                    row.min_annual_usd = float(best_q.annual_usd)
+                    row.best_cycle = best_q.cycle
+                row.value_score = val_res.value_score
+                row.value_grade = val_res.value_grade
+                repaired_cycle_pids.append(row.pid)
+
     existing_by_pid: dict[int, ProductModel] = {row.pid: row for row in existing_rows}
     existing_pids = set(existing_by_pid)
     inserted_pids: list[int] = []
@@ -642,6 +704,7 @@ async def seed_database(
     return {
         "inserted_seed_pids": inserted_pids,
         "extended_upserted_pids": extended_upserted_pids,
+        "repaired_cycle_pids": repaired_cycle_pids,
         "total_seed_plans": len(CLASSIC_SPECIAL_SEED_PLANS),
         "seeded_settings_keys": seeded_settings_keys,
     }

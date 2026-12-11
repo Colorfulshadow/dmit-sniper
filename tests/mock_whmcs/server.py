@@ -105,6 +105,7 @@ class MockWhmcsServer:
         self.override_checkout_total: Decimal | None = None
         self.submit_hang_seconds: float = 0.0
         self.use_btn_empty_cart_only: bool = False
+        self.dmit_cart_2020_mode: bool = False
 
         # Announcements & public catalog
         self.rss_announcement_pids: list[int] = []
@@ -590,6 +591,84 @@ class MockWhmcsServer:
             for cf in plan.custom_fields
         )
 
+        if self.dmit_cart_2020_mode:
+            cycle_boxes = "".join(
+                f'<div class="billing-cycle-box" value="{html.escape(cyc)}">{html.escape(cyc.title())}</div>'
+                for cyc in plan.cycles
+            )
+            page = f"""<!doctype html>
+<html>
+<head><title>Shopping Cart - DMIT, Inc.</title></head>
+<body>
+  <form id="frmConfigureProduct">
+    <input type="hidden" name="pid" value="{plan.pid}" />
+    <div class="cart-products-title">{html.escape(plan.name)}</div>
+    <div class="product-info">{html.escape(plan.raw_specs)}</div>
+    <div class="alert alert-danger hidden" id="containerProductValidationErrors">
+      <p>Please correct the following errors before continuing:</p>
+      <ul id="containerProductValidationErrorsList"></ul>
+    </div>
+    <div class="billing-cycle-group">{cycle_boxes}</div>
+    <div class="hidden">
+      <select name="billingcycle" id="inputBillingcycle" onchange="if (!window.__cfRLUnblockHandlers) return false;">{cycle_opts}</select>
+    </div>
+    <input type="text" id="inputHostname" name="hostname" value="" />
+    <input type="password" id="inputRootpw" name="rootpw" value="" />
+    <div id="dmitSshKeySection">
+      <span class="hidden" id="dmitSshKeyOptional">(optional)</span>
+      <div class="alert hidden" id="dmitSshKeyKeystoreMsg"></div>
+      <div id="dmitSshKeyPicker"></div>
+      <textarea id="dmitSshKey" name="customfield[1025]" readonly></textarea>
+    </div>
+    {"".join(cfg_selects)}
+    {custom_inputs}
+    <button type="submit" id="btnCompleteProductConfig">Continue</button>
+  </form>
+  <script src="/modules/addons/ssh_keys/templates/assets/js/cart.js"></script>
+  <script>
+    // Simulate Cloudflare Rocket Loader deferring all scripts & submit handlers until 250ms AFTER window.load
+    window.__cfRLUnblockHandlers = false;
+    window.addEventListener('load', () => {{
+      setTimeout(() => {{
+        window.__cfRLUnblockHandlers = true;
+        window.DmitSshKeysPicker = true;
+        document.getElementById('dmitSshKeyPicker').innerHTML = '<svg class="ssh_keys_loading"></svg>';
+        document.querySelectorAll('.billing-cycle-box').forEach(box => {{
+          box.addEventListener('click', () => {{
+            document.getElementById('inputBillingcycle').value = box.getAttribute('value');
+          }});
+        }});
+        document.getElementById('frmConfigureProduct').addEventListener('submit', async (ev) => {{
+          ev.preventDefault();
+          const fd = new URLSearchParams(new FormData(ev.target));
+          const resp = await fetch('/cart.php?a=confproduct&ajax=1', {{
+            method: 'POST',
+            headers: {{'Content-Type': 'application/x-www-form-urlencoded'}},
+            body: fd.toString(),
+          }});
+          const text = await resp.text();
+          if (resp.status === 422) {{
+            const errBox = document.getElementById('containerProductValidationErrors');
+            const errList = document.getElementById('containerProductValidationErrorsList');
+            errList.innerHTML = '<li>' + text + '</li>';
+            errBox.classList.remove('hidden');
+            return;
+          }}
+          await new Promise(r => setTimeout(r, 350));
+          window.location.href = '/cart.php?a=view';
+        }});
+        setTimeout(() => {{
+          const spinner = document.querySelector('.ssh_keys_loading');
+          if (spinner) spinner.remove();
+          document.getElementById('dmitSshKey').value = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey user@test';
+        }}, 450);
+      }}, 250);
+    }});
+  </script>
+</body>
+</html>"""
+            return "200 OK", [], page, "text/html; charset=utf-8"
+
         page = f"""<!doctype html>
 <html>
 <head><title>Configure - {html.escape(plan.name)}</title></head>
@@ -611,6 +690,16 @@ class MockWhmcsServer:
         self,
         form: dict[str, list[str]],
     ) -> tuple[str, list[str], str, str]:
+        if self.dmit_cart_2020_mode:
+            hostname_val = (form.get("hostname") or [""])[0].strip()
+            ssh_key_val = (form.get("customfield[1025]") or [""])[0].strip()
+            if not hostname_val or not ssh_key_val:
+                return (
+                    "422 Unprocessable Entity",
+                    [],
+                    "Missing hostname or SSH public key",
+                    "text/plain; charset=utf-8",
+                )
         pid = int((form.get("pid") or ["0"])[0] or "0")
         plan = self.plans.get(pid)
         if plan is not None and plan.state == "in_stock":
@@ -672,6 +761,42 @@ class MockWhmcsServer:
             for cyc, amt in recurring_totals.items()
         )
 
+        if self.dmit_cart_2020_mode:
+            boxes_html: list[str] = []
+            for idx, item in enumerate(self.cart):
+                line_total = (item.price * item.quantity).quantize(_CENT)
+                boxes_html.append(
+                    f"""<div class="view-cart-box">
+  <div class="product-name">{html.escape(item.title)}
+    <div class="btns">
+      <a class="btn" href="/cart.php?a=confproduct&i={idx}">Edit</a>
+      <button type="button" onclick="removeItem('p','{idx}')">Remove</button>
+    </div>
+  </div>
+  <div class="cart-box-bottom">
+    <div class="item-qty"></div>
+    <div class="cart-box-price"><div class="price-text">{self._format_money(line_total)} {html.escape(item.cycle.title())}</div></div>
+  </div>
+</div>"""
+                )
+            dmit_cart_page = f"""<!doctype html>
+<html>
+<head><title>Shopping Cart - DMIT, Inc.</title></head>
+<body>
+  <button type="button" id="btnEmptyCart" onclick="document.getElementById('modalEmptyCart').style.display='block'">Empty Cart</button>
+  <form method="post" action="/cart.php?a=empty">
+    <div id="modalEmptyCart" style="display:none"><button type="submit" class="btn btn-primary">Yes</button></div>
+  </form>
+  {"".join(boxes_html)}
+  <div class="view-cart-items"></div>
+  <div id="recurring">{rec_blocks}</div>
+  <span class="hidden" id="totalDueToday">{self._format_money(total_due)}</span>
+  <div class="total-price-num checkout">{self._format_money(total_due)}</div>
+  <a id="checkout" href="/cart.php?a=checkout&language=english">Checkout</a>
+</body>
+</html>"""
+            return "200 OK", [], dmit_cart_page, "text/html; charset=utf-8"
+
         page = f"""<!doctype html>
 <html>
 <head><title>Review & Checkout - DMIT</title></head>
@@ -714,9 +839,10 @@ class MockWhmcsServer:
 
         credit_section = ""
         if self.credit_balance_usd >= total_due and total_due > Decimal("0.00"):
+            full_id = "useFullCreditOnCheckout" if self.dmit_cart_2020_mode else "useCreditOnCheckout"
             credit_section = f"""
 <span id="spanFullCredit">Available credit balance of ${self.credit_balance_usd:.2f} USD covers full order</span>
-<input type="checkbox" id="useCreditOnCheckout" name="use_credit" value="1" checked />
+<input type="checkbox" id="{full_id}" name="use_credit" value="1" checked />
 <input type="checkbox" id="skipCreditOnCheckout" name="skip_credit" value="1" />"""
         elif self.credit_balance_usd > Decimal("0.00"):
             credit_section = f"""

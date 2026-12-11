@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+import json
 import logging
+import secrets
 import time
 from typing import Any, Literal
 from urllib.parse import urljoin
@@ -16,7 +19,10 @@ from backend.core.security import SecretManager
 from backend.core.types import BrowserDriverAdapter, RawPageSnapshot
 from backend.domain.parser import (
     classify_pid_page,
+    extract_latest_unpaid_invoice_id,
     extract_product_title,
+    extract_visible_validation_error,
+    match_gateway_preference,
     parse_cart_view,
     parse_checkout_page,
     parse_order_confirmation,
@@ -390,6 +396,14 @@ class CheckoutOrchestrator:
                 cart = parse_cart_view(view_snap.html)
                 if not cart.is_empty and cart.has_empty_cart_button:
                     await _ctx_click_nav(ctx, "#btnEmptyCart")
+                    if callable(getattr(ctx, "evaluate", None)):
+                        has_empty_modal = await ctx.evaluate(
+                            "Boolean(document.querySelector('#modalEmptyCart button[type=\"submit\"]'))"
+                        )
+                        if has_empty_modal:
+                            await _ctx_click_nav(
+                                ctx, '#modalEmptyCart button[type="submit"]'
+                            )
                     view_snap = await _ctx_goto(
                         ctx, f"{base_url}/cart.php?a=view&language=english"
                     )
@@ -457,7 +471,21 @@ class CheckoutOrchestrator:
                 preferred_cycles[0] if preferred_cycles else "annually"
             )
 
-            # Set billingcycle via <select> or radio
+            # Wait for DMIT async SSH keystore picker & auto-fill hostname/rootpw if needed
+            await _prepare_dmit_config_form(ctx, custom_options)
+
+            # Set billingcycle via DMIT .billing-cycle-box + <select> or radio
+            if callable(getattr(ctx, "evaluate", None)):
+                await ctx.evaluate(
+                    f"""(() => {{
+                        const box = document.querySelector({json.dumps(f'.billing-cycle-box[value="{chosen_cycle}"]')});
+                        if (box) {{
+                            box.click();
+                            return true;
+                        }}
+                        return false;
+                    }})()"""
+                )
             set_sel = await _ctx_set_value(
                 ctx, 'select[name="billingcycle"]', chosen_cycle
             )
@@ -468,17 +496,40 @@ class CheckoutOrchestrator:
                     True,
                 )
 
-            # Fill custom configoption / customfield inputs
+            # Fill custom configoption / customfield inputs (supporting radio, checkbox, select, text, textarea)
             for field_name, field_val in custom_options.items():
-                await _ctx_set_value(ctx, f'[name="{field_name}"]', str(field_val))
+                await _apply_custom_option(ctx, field_name, str(field_val))
 
-            clicked_cfg = await _ctx_click_nav(ctx, "#btnCompleteProductConfig")
+            clicked_cfg = await _ctx_click_nav(
+                ctx, "#btnCompleteProductConfig", timeout_s=15.0
+            )
             if not clicked_cfg:
                 return {
                     "outcome": "needs_review",
                     "product_name": official_name,
                     "reason": "商品配置页缺少提交按钮 #btnCompleteProductConfig",
                 }
+
+            if callable(getattr(ctx, "evaluate", None)) and callable(
+                getattr(ctx, "get_snapshot", None)
+            ):
+                post_cfg_snap = await _ctx_get_snapshot(ctx)
+                post_cfg_url = (post_cfg_snap.final_url or "").lower()
+                if "a=confproduct" in post_cfg_url or "a=add" in post_cfg_url:
+                    cfg_err = extract_visible_validation_error(post_cfg_snap.html)
+                    if cfg_err:
+                        return {
+                            "outcome": "failed",
+                            "product_name": official_name,
+                            "billing_cycle": chosen_cycle,
+                            "reason": f"商品配置页校验未通过：{cfg_err}",
+                        }
+                elif "a=confdomains" in post_cfg_url:
+                    await _ctx_click_nav(
+                        ctx,
+                        '#frmProductDomainSelections button[type="submit"], #btnDomainContinue',
+                        timeout_s=15.0,
+                    )
 
             # Step 3: Verify /cart.php?a=view unique item, qty==1, USD, and recurring/due <= budget
             cart_snap = await _ctx_goto(
@@ -546,6 +597,8 @@ class CheckoutOrchestrator:
                     "reason": chk_gate.gate_reason,
                 }
 
+            await _wait_for_page_scripts_ready(ctx)
+
             chk = parse_checkout_page(chk_snap.html)
             if not chk.is_logged_in:
                 return {
@@ -579,13 +632,14 @@ class CheckoutOrchestrator:
                     "reason": f"结账页总价 ${final_due} USD 超出预算硬上限 ${budget_cap} USD",
                 }
 
-            # Resolve non-credit-card gateway
+            # Resolve non-credit-card gateway (supports token matching such as 'alipay' -> 'antom_alipay_cn')
             chosen_gateway: str | None
             if default_gateway.lower() == "auto":
                 chosen_gateway = chk.recommended_gateway
             else:
-                lower_map = {g.lower(): g for g in chk.non_cc_gateways}
-                chosen_gateway = lower_map.get(default_gateway.lower())
+                chosen_gateway = match_gateway_preference(
+                    chk.non_cc_gateways, default_gateway
+                )
 
             # Apply payment_policy (credit_or_manual | manual_invoice | credit_only)
             payment_used: str
@@ -600,7 +654,7 @@ class CheckoutOrchestrator:
                     }
                 payment_used = "credit"
                 if chk.has_use_credit_option:
-                    await _ctx_set_checked(ctx, "#useCreditOnCheckout", True)
+                    await _ctx_set_use_credit(ctx, True)
                 if chk.has_skip_credit_option:
                     await _ctx_set_checked(ctx, "#skipCreditOnCheckout", False)
                 if chosen_gateway:
@@ -622,7 +676,7 @@ class CheckoutOrchestrator:
                 if chk.has_skip_credit_option:
                     await _ctx_set_checked(ctx, "#skipCreditOnCheckout", True)
                 if chk.has_use_credit_option:
-                    await _ctx_set_checked(ctx, "#useCreditOnCheckout", False)
+                    await _ctx_set_use_credit(ctx, False)
                 await _ctx_set_checked(
                     ctx,
                     f'input[name="paymentmethod"][value="{chosen_gateway}"]',
@@ -633,7 +687,7 @@ class CheckoutOrchestrator:
                 if chk.has_full_credit:
                     payment_used = "credit"
                     if chk.has_use_credit_option:
-                        await _ctx_set_checked(ctx, "#useCreditOnCheckout", True)
+                        await _ctx_set_use_credit(ctx, True)
                     if chk.has_skip_credit_option:
                         await _ctx_set_checked(ctx, "#skipCreditOnCheckout", False)
                     if chosen_gateway:
@@ -655,7 +709,7 @@ class CheckoutOrchestrator:
                     if chk.has_skip_credit_option:
                         await _ctx_set_checked(ctx, "#skipCreditOnCheckout", True)
                     if chk.has_use_credit_option:
-                        await _ctx_set_checked(ctx, "#useCreditOnCheckout", False)
+                        await _ctx_set_use_credit(ctx, False)
                     await _ctx_set_checked(
                         ctx,
                         f'input[name="paymentmethod"][value="{chosen_gateway}"]',
@@ -728,19 +782,61 @@ class CheckoutOrchestrator:
                 }
 
             conf = parse_order_confirmation(confirm_snap.html, confirm_snap.final_url)
+            dmit_order_id = conf.dmit_order_id or ""
+            dmit_invoice_id = conf.dmit_invoice_id or ""
+            raw_invoice_url = conf.invoice_url or ""
+
+            if not dmit_invoice_id:
+                seen_inv = str(getattr(ctx, "last_seen_invoice_url", "") or "")
+                if seen_inv:
+                    seen_conf = parse_order_confirmation("", seen_inv)
+                    if seen_conf.dmit_invoice_id:
+                        dmit_invoice_id = seen_conf.dmit_invoice_id
+                        raw_invoice_url = seen_conf.invoice_url or ""
+
+            if not (dmit_order_id or dmit_invoice_id):
+                confirm_url_low = (confirm_snap.final_url or "").lower()
+                if "a=checkout" in confirm_url_low:
+                    chk_err = extract_visible_validation_error(confirm_snap.html)
+                    if chk_err:
+                        return {
+                            "outcome": "needs_review",
+                            "product_name": official_name,
+                            "billing_cycle": chosen_cycle,
+                            "total_due_usd": str(final_due),
+                            "payment_used": payment_used,
+                            "gateway_code": chosen_gateway or "",
+                            "reason": f"提交结账表单后结账页返回提示：{chk_err}（请人工核对账单）",
+                        }
+                else:
+                    # Browser redirected away from a=checkout (e.g. external Alipay/Stripe gateway or a=complete):
+                    # recover the newly created unpaid invoice ID directly from /clientarea.php?action=invoices.
+                    try:
+                        inv_snap = await _ctx_goto(
+                            ctx,
+                            f"{base_url}/clientarea.php?action=invoices&language=english",
+                        )
+                        latest_unpaid = extract_latest_unpaid_invoice_id(inv_snap.html)
+                        if latest_unpaid:
+                            dmit_invoice_id = latest_unpaid
+                            raw_invoice_url = f"{base_url}/viewinvoice.php?id={latest_unpaid}"
+                    except Exception:
+                        pass
+
             resolved_invoice_url = ""
-            if conf.invoice_url:
+            if dmit_invoice_id:
+                resolved_invoice_url = f"{base_url}/viewinvoice.php?id={dmit_invoice_id}"
+            elif raw_invoice_url:
                 resolved_invoice_url = (
-                    urljoin(f"{base_url}/", conf.invoice_url)
-                    if not conf.invoice_url.startswith(("http://", "https://"))
-                    else conf.invoice_url
-                )
-            elif conf.dmit_invoice_id:
-                resolved_invoice_url = (
-                    f"{base_url}/viewinvoice.php?id={conf.dmit_invoice_id}"
+                    urljoin(f"{base_url}/", raw_invoice_url)
+                    if not raw_invoice_url.startswith(("http://", "https://"))
+                    else raw_invoice_url
                 )
 
-            if not conf.is_success and payment_used != "credit":
+            has_confirmation = bool(
+                dmit_order_id or dmit_invoice_id or resolved_invoice_url
+            )
+            if not has_confirmation and payment_used != "credit":
                 return {
                     "outcome": "needs_review",
                     "product_name": official_name,
@@ -758,8 +854,8 @@ class CheckoutOrchestrator:
                 "total_due_usd": str(final_due),
                 "payment_used": payment_used,
                 "gateway_code": chosen_gateway or "",
-                "dmit_order_id": conf.dmit_order_id or "",
-                "dmit_invoice_id": conf.dmit_invoice_id or "",
+                "dmit_order_id": dmit_order_id,
+                "dmit_invoice_id": dmit_invoice_id,
                 "invoice_url": resolved_invoice_url,
                 "is_paid": bool(conf.is_paid or payment_used == "credit"),
                 "available_gateways": chk.non_cc_gateways,
@@ -1061,6 +1157,148 @@ async def _ctx_set_value(ctx: Any, selector: str, value: str) -> bool:
 
 async def _ctx_set_checked(ctx: Any, selector: str, checked: bool) -> bool:
     return bool(await ctx.set_checked(selector, checked))
+
+
+async def _ctx_set_use_credit(ctx: Any, checked: bool) -> bool:
+    """Toggle WHMCS full-credit (#useFullCreditOnCheckout) and/or partial-credit (#useCreditOnCheckout) inputs."""
+    r_full = await _ctx_set_checked(ctx, "#useFullCreditOnCheckout", checked)
+    r_part = await _ctx_set_checked(ctx, "#useCreditOnCheckout", checked)
+    return bool(r_full or r_part)
+
+
+async def _wait_for_page_scripts_ready(ctx: Any, *, timeout_s: float = 4.5) -> None:
+    """Wait for Cloudflare Rocket Loader (`__cfRLUnblockHandlers`) and WHMCS jQuery scripts to finish executing."""
+    eval_fn = getattr(ctx, "evaluate", None)
+    if not callable(eval_fn):
+        return
+    deadline = asyncio.get_running_loop().time() + timeout_s
+    while asyncio.get_running_loop().time() < deadline:
+        ready = await eval_fn(
+            """(() => {
+                const html = document.documentElement ? document.documentElement.outerHTML : '';
+                const usesRocketLoader = Boolean(
+                    document.querySelector('script[src*="rocket-loader"]')
+                    || html.includes('__cfRLUnblockHandlers')
+                );
+                if (usesRocketLoader && !window.__cfRLUnblockHandlers) {
+                    return false;
+                }
+                const usesWhmcsJq = Boolean(document.querySelector('script[src*="scripts.min.js"]'));
+                if (usesWhmcsJq && !window.jQuery) {
+                    return false;
+                }
+                return true;
+            })()"""
+        )
+        if ready:
+            return
+        await asyncio.sleep(0.15)
+
+
+async def _prepare_dmit_config_form(
+    ctx: Any,
+    custom_options: dict[str, str],
+) -> None:
+    """Wait for Rocket Loader, WHMCS form submit handler, and DMIT async SSH keystore auto-pick."""
+    eval_fn = getattr(ctx, "evaluate", None)
+    if not callable(eval_fn):
+        return
+
+    await _wait_for_page_scripts_ready(ctx, timeout_s=5.0)
+
+    fallback_host = f"DMIT-{secrets.token_hex(5)}"
+    fallback_pw = f"Dm!t{secrets.token_urlsafe(12)}9#"
+    custom_keys_json = json.dumps(list(custom_options.keys()))
+
+    # 1. Wait up to 5.0s for WHMCS jQuery submit handler on #frmConfigureProduct + #dmitSshKeySection keystore AJAX
+    deadline = asyncio.get_running_loop().time() + 5.0
+    while asyncio.get_running_loop().time() < deadline:
+        ready = await eval_fn(
+            f"""(() => {{
+                const form = document.getElementById('frmConfigureProduct');
+                if (
+                    form
+                    && !form.getAttribute('action')
+                    && document.querySelector('script[src*="scripts.min.js"]')
+                    && window.jQuery
+                    && typeof window.jQuery._data === 'function'
+                ) {{
+                    const evts = window.jQuery._data(form, 'events');
+                    if (!evts || !evts.submit) return false;
+                }}
+                const sec = document.getElementById('dmitSshKeySection');
+                if (!sec) return true;
+                const customKeys = new Set({custom_keys_json});
+                const keyField = document.getElementById('dmitSshKey');
+                if (keyField && keyField.name && customKeys.has(keyField.name)) return true;
+                const optBadge = document.getElementById('dmitSshKeyOptional');
+                if (optBadge && !optBadge.classList.contains('hidden')) return true;
+                const hasSshCartScript = Boolean(document.querySelector('script[src*="ssh_keys"][src*="cart.js"]'));
+                if (hasSshCartScript && !window.DmitSshKeysPicker) return false;
+                if (sec.querySelector('.ssh_keys_loading')) return false;
+                if (keyField && (keyField.value || '').trim().length > 0) return true;
+                const msgBox = document.getElementById('dmitSshKeyKeystoreMsg');
+                if (msgBox && !msgBox.classList.contains('hidden')) return true;
+                return !window.DmitSshKeysPicker && !hasSshCartScript;
+            }})()"""
+        )
+        if ready:
+            break
+        await asyncio.sleep(0.15)
+
+    # 2. Ensure #inputHostname and #inputRootpw are populated if main.js has not filled them yet
+    await eval_fn(
+        f"""(() => {{
+            const customKeys = new Set({custom_keys_json});
+            const hostInp = document.querySelector('#frmConfigureProduct #inputHostname, #frmConfigureProduct input[name="hostname"]');
+            if (hostInp && !customKeys.has('hostname') && !(hostInp.value || '').trim()) {{
+                hostInp.value = {json.dumps(fallback_host)};
+                hostInp.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                hostInp.dispatchEvent(new Event('change', {{ bubbles: true }}));
+            }}
+            const pwInp = document.querySelector('#frmConfigureProduct #inputRootpw, #frmConfigureProduct input[name="rootpw"]');
+            if (pwInp && !customKeys.has('rootpw') && !(pwInp.value || '').trim()) {{
+                pwInp.value = {json.dumps(fallback_pw)};
+                pwInp.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                pwInp.dispatchEvent(new Event('change', {{ bubbles: true }}));
+            }}
+            return true;
+        }})()"""
+    )
+
+
+async def _apply_custom_option(ctx: Any, field_name: str, field_val: str) -> bool:
+    """Apply a configurable option or custom field regardless of select / radio / checkbox / text input type."""
+    eval_fn = getattr(ctx, "evaluate", None)
+    if callable(eval_fn):
+        kind = await eval_fn(
+            f"""(() => {{
+                const el = document.querySelector({json.dumps(f'[name="{field_name}"]')});
+                if (!el) return 'missing';
+                if (el.tagName === 'INPUT') return (el.type || 'text').toLowerCase();
+                return el.tagName.toLowerCase();
+            }})()"""
+        )
+        if kind == "radio":
+            await eval_fn(
+                f"""(() => {{
+                    const osOpt = document.querySelector({json.dumps(f'.os-option[data-name="{field_name}"][data-value="{field_val}"]')});
+                    if (osOpt) {{ osOpt.click(); return true; }}
+                    const boxOpt = document.querySelector({json.dumps(f'.custom-radio-box[name="{field_name}"][value="{field_val}"]')});
+                    if (boxOpt) {{ boxOpt.click(); return true; }}
+                    return false;
+                }})()"""
+            )
+            return await _ctx_set_checked(
+                ctx,
+                f'input[name="{field_name}"][value="{field_val}"]',
+                True,
+            )
+        if kind == "checkbox":
+            want = field_val.strip().lower() not in {"", "0", "false", "no", "off"}
+            return await _ctx_set_checked(ctx, f'input[name="{field_name}"]', want)
+
+    return await _ctx_set_value(ctx, f'[name="{field_name}"]', field_val)
 
 
 async def _ctx_click_nav(ctx: Any, selector: str, *, timeout_s: float = 15.0) -> bool:

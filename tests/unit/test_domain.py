@@ -25,8 +25,11 @@ from backend.domain import (
     detect_region,
     evaluate_value_rule,
     extract_cycle_quotes,
+    extract_latest_unpaid_invoice_id,
     extract_pids_from_announcement,
     extract_product_title,
+    extract_visible_validation_error,
+    match_gateway_preference,
     match_pid_rule,
     parse_cart_view,
     parse_checkout_page,
@@ -1003,6 +1006,148 @@ def test_live_dmit_custom_orderform_specs_and_unallocated_pid281_not_found() -> 
         ),
     )
     assert zh_gate.state == "gated"
+
+
+def test_real_dmit_cart_2020_dom_four_digit_prices_and_antom_alipay_gateway() -> None:
+    """Regression for live DMIT dmit_cart_2020 (.view-cart-box, $1798.80 4-digit prices, antom_alipay_cn, #useFullCreditOnCheckout)."""
+    # 1. 4-digit uncomma'd USD prices MUST NOT truncate '$1798.80' -> '179.00'
+    quotes = extract_cycle_quotes(
+        """
+        <form id="frmConfigureProduct">
+          <select name="billingcycle" id="inputBillingcycle">
+            <option value="monthly">$149.90 USD Monthly</option>
+            <option value="quarterly">$449.70 USD Quarterly</option>
+            <option value="semiannually">$899.40 USD Semi-Annually</option>
+            <option value="annually">$1798.80 USD Annually</option>
+          </select>
+        </form>
+        """
+    )
+    assert quotes["annually"].order_usd == Decimal("1798.80")
+    assert quotes["annually"].annual_usd == Decimal("1798.80")
+
+    # 2. Live DMIT dmit_cart_2020 /cart.php?a=view renders .view-cart-box sibling to empty .view-cart-items
+    dmit_cart_html = """<!doctype html>
+    <html><body>
+      <div id="order-standard_cart">
+        <button id="btnEmptyCart" type="button">Empty Cart</button>
+        <form action="/cart.php?a=view" method="post">
+          <div class="view-cart-box">
+            <div class="product-name">
+              HKG.AN5.Pro.MINI
+              <div class="btns">
+                <a class="btn btn-primary btn-sm" href="/cart.php?a=confproduct&amp;i=0">Edit</a>
+                <button class="btn btn-danger btn-sm btn-remove-from-cart"
+                        onclick="if (!window.__cfRLUnblockHandlers) return false; removeItem('p','0')"
+                        type="button">Remove</button>
+              </div>
+            </div>
+            <div class="cart-box-bottom">
+              <div class="item-qty"></div>
+              <div class="cart-box-price">
+                <div class="price-text">$1798.80 USD Annually</div>
+              </div>
+            </div>
+          </div>
+          <div class="view-cart-items"></div>
+        </form>
+        <span id="recurring">
+          <span id="recurringAnnually"><span class="cost">$1798.80 USD</span> Annually</span>
+        </span>
+        <span class="hidden" id="totalDueToday">$1798.80 USD</span>
+        <div class="total-price-num checkout">$1798.80 USD</div>
+        <a href="cart.php?a=checkout" id="checkout">Checkout</a>
+      </div>
+    </body></html>"""
+    cart = parse_cart_view(dmit_cart_html)
+    assert cart.is_empty is False
+    assert len(cart.items) == 1
+    assert cart.total_quantity == 1
+    assert cart.items[0].title == "HKG.AN5.Pro.MINI"
+    assert cart.total_due_today_usd == Decimal("1798.80")
+    assert cart.recurring_by_cycle["annually"] == Decimal("1798.80")
+    assert cart.remove_urls == ["cart.php?a=remove&r=p&i=0"]
+
+    # 3. Live DMIT dmit_cart_2020 /cart.php?a=checkout gateway priority & #useFullCreditOnCheckout
+    dmit_checkout_html = """<!doctype html>
+    <html><body>
+      <form id="frmCheckout" method="post" action="/cart.php?a=checkout">
+        <input type="hidden" name="custtype" id="inputCustType" value="existing" />
+        <input type="email" name="email" id="inputEmail" value="user@example.com" readonly="readonly" />
+        <div id="applyCreditContainer" data-apply-credit="1">
+          <input type="radio" name="applycredit" id="useFullCreditOnCheckout" value="1" checked />
+          <input type="radio" name="applycredit" id="skipCreditOnCheckout" value="0" />
+          Do not apply any credit from my credit balance of $2500.00 USD
+        </div>
+        <div id="paymentGatewaysContainer">
+          <span class="radio-inline active">
+            <div class="iradio_square-blue checked">
+              <input type="radio" name="paymentmethod" value="stripe_next" data-payment-type="Invoices" class="payment-methods" checked />
+            </div>
+            Credit Card &amp; Others
+          </span>
+          <span class="radio-inline">
+            <div class="iradio_square-blue">
+              <input type="radio" name="paymentmethod" value="antom_alipay_cn" data-payment-type="Invoices" class="payment-methods" />
+            </div>
+            Alipay
+          </span>
+          <span class="radio-inline">
+            <div class="iradio_square-blue">
+              <input type="radio" name="paymentmethod" value="banktransfer" data-payment-type="Invoices" class="payment-methods" />
+            </div>
+            Manual Bank Transfer
+          </span>
+        </div>
+        <div class="cc-input-container hidden" id="creditCardInputFields">
+          <input type="tel" name="ccnumber" id="inputCardNumber" />
+        </div>
+        <span class="hidden" id="totalDueToday">$1798.80 USD</span>
+        <div class="total-price-num checkout">$1798.80 USD</div>
+        <input type="checkbox" name="accepttos" id="accepttos" />
+        <button type="submit" id="btnCompleteOrder">Complete Order</button>
+        <div class="alert alert-danger text-center gateway-errors hidden"></div>
+        <div class="alert alert-danger hidden" id="generatePwLengthError">Please enter a number between 8 and 64</div>
+      </form>
+    </body></html>"""
+    chk = parse_checkout_page(dmit_checkout_html)
+    assert chk.is_logged_in is True
+    assert chk.non_cc_gateways == ["stripe_next", "antom_alipay_cn", "banktransfer"]
+    assert chk.recommended_gateway == "antom_alipay_cn"
+    assert match_gateway_preference(chk.non_cc_gateways, "alipay") == "antom_alipay_cn"
+    assert match_gateway_preference(chk.non_cc_gateways, "stripe") == "stripe_next"
+    assert chk.has_full_credit is True
+    assert chk.has_use_credit_option is True
+    assert chk.credit_available_usd == Decimal("2500.00")
+    assert chk.total_due_usd == Decimal("1798.80")
+    assert extract_visible_validation_error(dmit_checkout_html) == ""
+
+    # 4. Visible validation errors & unpaid invoice list recovery
+    err_html = """
+      <div class="alert alert-danger" id="containerProductValidationErrors">
+        <ul><li>You must provide an SSH public key</li></ul>
+      </div>
+      <div class="alert alert-danger hidden" id="generatePwLengthError">Hidden modal text</div>
+    """
+    assert "You must provide an SSH public key" in extract_visible_validation_error(err_html)
+
+    invoices_html = """
+    <table id="tableInvoicesList">
+      <tbody>
+        <tr onclick="clickableSafeRedirect(event, 'viewinvoice.php?id=990101', false)">
+          <td>990101</td><td>$49.90 USD</td><td><span class="status status-paid">Paid</span></td>
+        </tr>
+        <tr onclick="clickableSafeRedirect(event, 'viewinvoice.php?id=990205', false)">
+          <td>990205</td><td>$49.90 USD</td><td><span class="status status-unpaid">Unpaid</span></td>
+        </tr>
+        <tr onclick="clickableSafeRedirect(event, 'viewinvoice.php?id=990188', false)">
+          <td>990188</td><td>$36.90 USD</td><td><span class="status status-unpaid">Unpaid</span></td>
+        </tr>
+      </tbody>
+    </table>
+    """
+    assert extract_latest_unpaid_invoice_id(invoices_html) == "990205"
+
 
 
 

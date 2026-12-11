@@ -487,3 +487,73 @@ async def test_e2e_whmcs_checkout_modes_financial_guards_idempotency_and_crash_r
     )
     assert retry_attempt is None
     assert whmcs.submit_count == 2
+
+
+async def test_e2e_live_dmit_cart_2020_ajax_ssh_keystore_view_cart_box_and_slow_submit(
+    l2_harness: dict[str, Any],
+) -> None:
+    """Real Chromium E2E regression for live DMIT dmit_cart_2020 theme:
+    - Async SSH keystore AJAX + auto-filled hostname + AJAX confproduct redirect
+    - .view-cart-box outside empty .view-cart-items + #modalEmptyCart
+    - 4-digit uncomma'd price ($1798.80 Annually vs $49.90 Biennially)
+    - antom_alipay_cn preferred over stripe_next and banktransfer
+    - >3.0s checkout POST latency (#btnCompleteOrder takes 3.6s) without premature 3s timeout
+    """
+    whmcs: MockWhmcsServer = l2_harness["whmcs"]
+    checkout: CheckoutOrchestrator = l2_harness["checkout"]
+
+    whmcs.dmit_cart_2020_mode = True
+    whmcs.use_btn_empty_cart_only = True
+    whmcs.set_checkout_options(
+        currency="USD",
+        gateways=["stripe_next", "antom_alipay_cn", "banktransfer"],
+        cc_gateways=set(),
+        submit_hang_seconds=3.6,
+    )
+    whmcs.set_account(logged_in=True, email="user@example.com", credit_balance_usd="0.00")
+
+    # 1. PID 125 with 4-digit price $1798.80 MUST NOT pass a $200.00 budget cap!
+    whmcs.set_pid_in_stock(
+        125,
+        name="HKG.AN5.Pro.MINI",
+        raw_specs="4 vCPU · 4 GB RAM · 80 GB SSD · 1500 GB · 1 Gbps",
+        cycle_prices={"monthly": "149.90", "annually": "1798.80"},
+    )
+    blocked_125 = await checkout.enqueue_snipe(
+        pid=125,
+        mode="auto_buy",
+        trigger_source="tg_command",
+        preferred_cycles=["annually"],
+        max_order_usd="200.00",
+    )
+    assert blocked_125 is not None
+    assert blocked_125.status == "failed"
+    assert whmcs.submit_count == 0
+
+    # 2. Seed residual cart item, snipe PID 186 ($49.90/yr) through full dmit_cart_2020 AJAX + 3.6s submit!
+    whmcs.seed_residual_cart_item(title="Residual.Box.Item", price="99.00")
+    whmcs.set_pid_in_stock(
+        186,
+        name="LAX.AN4.Pro.MALIBU",
+        raw_specs="1 vCPU · 1 GB RAM · 20 GB SSD · 1000 GB · 1 Gbps",
+        cycle_prices={"monthly": "14.90", "annually": "49.90"},
+    )
+    sniped = await checkout.enqueue_snipe(
+        pid=186,
+        mode="auto_buy",
+        trigger_source="tg_command",
+        preferred_cycles=["annually"],
+        max_order_usd="55.00",
+        payment_policy="credit_or_manual",
+    )
+    assert sniped is not None
+    assert sniped.status == "completed", f"Expected completed, got {sniped.status}: {sniped.error_detail}"
+    assert sniped.billing_cycle == "annually"
+    assert sniped.total_due_usd == "49.90"
+    assert sniped.gateway_code == "antom_alipay_cn"
+    assert sniped.payment_used == "manual_invoice"
+    assert "viewinvoice.php?id=" in sniped.invoice_url
+    assert whmcs.submit_count == 1
+    assert whmcs.checkout_submissions[-1]["paymentmethod"] == "antom_alipay_cn"
+    assert whmcs.checkout_submissions[-1]["accepttos"] is True
+

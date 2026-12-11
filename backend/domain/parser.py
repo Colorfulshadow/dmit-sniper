@@ -132,7 +132,9 @@ _NON_USD_CURRENCY_RE = re.compile(
     re.IGNORECASE,
 )
 _USD_SYMBOL_OR_CODE_RE = re.compile(r"(?:\$|\bUSD\b)", re.IGNORECASE)
-_MONEY_NUMBER_RE = re.compile(r"(\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)")
+_MONEY_NUMBER_RE = re.compile(
+    r"(?<![\d,])((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?)(?![\d,])"
+)
 
 _PID_LINK_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"cart\.php\?[^\s\"'<>#]*?(?:^|[?&])pid=(\d+)\b", re.IGNORECASE),
@@ -762,12 +764,18 @@ def extract_pids_from_announcement(text_or_html: str) -> list[int]:
 
 
 def _extract_cart_item_title(item_el: Tag) -> str:
-    title_el = item_el.select_one(".item-title")
+    title_el = (
+        item_el.select_one(".item-title")
+        or item_el.select_one(".product-name")
+        or item_el.select_one(".product-title")
+    )
     if title_el is None:
         return ""
     title_copy = BeautifulSoup(str(title_el), "lxml")
-    # Strip WHMCS inline "Edit" action links/buttons nested inside .item-title
-    for edit_node in title_copy.select('a[href*="confproduct"], button, .btn'):
+    # Strip WHMCS / DMIT inline "Edit" / "Remove" action links and button toolbars nested inside title
+    for edit_node in title_copy.select(
+        '.btns, a[href*="confproduct"], a[href*="a=remove"], button, .btn'
+    ):
         edit_node.decompose()
     txt = _clean_text(title_copy.get_text(" ", strip=True))
     if txt:
@@ -775,12 +783,40 @@ def _extract_cart_item_title(item_el: Tag) -> str:
     return _clean_text(title_el.get_text(" ", strip=True))
 
 
+_REMOVE_ITEM_ONCLICK_RE = re.compile(
+    r"removeItem\(\s*['\"]([A-Za-z]+)['\"]\s*,\s*['\"](\d+)['\"]\s*\)"
+)
+
+
+def _extract_cart_item_remove_url(item_el: Tag) -> str | None:
+    rem_link = item_el.select_one('a[href*="a=remove"]')
+    if rem_link and rem_link.get("href"):
+        return str(rem_link.get("href")).strip()
+    for btn in item_el.select("[onclick*='removeItem']"):
+        onclick_raw = str(btn.get("onclick") or "")
+        m_rem = _REMOVE_ITEM_ONCLICK_RE.search(onclick_raw)
+        if m_rem:
+            return f"cart.php?a=remove&r={m_rem.group(1)}&i={m_rem.group(2)}"
+    return None
+
+
 def parse_cart_view(html: str) -> CartSnapshot:
-    """Parse WHMCS `/cart.php?a=view` DOM into a structured CartSnapshot."""
+    """Parse WHMCS `/cart.php?a=view` DOM (both classic `standard_cart` and DMIT `dmit_cart_2020`) into CartSnapshot."""
     soup = BeautifulSoup(html or "", "lxml")
 
+    candidate_els: list[Tag] = list(soup.select(".view-cart-items .item"))
+    for box_el in soup.select(".view-cart-box"):
+        if any(
+            box_el is existing or box_el in existing.parents or existing in box_el.parents
+            for existing in candidate_els
+        ):
+            continue
+        candidate_els.append(box_el)
+
     items: list[CartItem] = []
-    for item_el in soup.select(".view-cart-items .item"):
+    for item_el in candidate_els:
+        if _is_element_hidden(item_el):
+            continue
         title = _extract_cart_item_title(item_el)
         qty = 1
         qty_inp = item_el.select_one('input[name^="qty"]')
@@ -793,10 +829,13 @@ def parse_cart_view(html: str) -> CartSnapshot:
         if qty <= 0:
             continue
 
-        price_el = item_el.select_one(".item-price")
+        price_el = (
+            item_el.select_one(".item-price")
+            or item_el.select_one(".cart-box-price .price-text")
+            or item_el.select_one(".cart-box-price")
+        )
         raw_price = _clean_text(price_el.get_text(" ", strip=True)) if price_el else ""
-        rem_link = item_el.select_one('a[href*="a=remove"]')
-        rem_url = str(rem_link.get("href")).strip() if rem_link and rem_link.get("href") else None
+        rem_url = _extract_cart_item_remove_url(item_el)
 
         if title or qty_inp is not None:
             items.append(
@@ -842,7 +881,11 @@ def parse_cart_view(html: str) -> CartSnapshot:
 
     recurring_usd = next(iter(recurring_by_cycle.values()), None)
 
-    total_el = soup.select_one("#totalDueToday")
+    total_el = (
+        soup.select_one("#totalDueToday")
+        or soup.select_one(".total-price-num.checkout")
+        or soup.select_one(".total-price-num")
+    )
     total_due_raw = _clean_text(total_el.get_text(" ", strip=True)) if total_el is not None else ""
     if total_due_raw:
         currency_samples.append(total_due_raw)
@@ -864,6 +907,9 @@ def parse_cart_view(html: str) -> CartSnapshot:
         href = str(link.get("href") or "").strip()
         if href and href not in remove_urls:
             remove_urls.append(href)
+    for item in items:
+        if item.remove_url and item.remove_url not in remove_urls:
+            remove_urls.append(item.remove_url)
 
     return CartSnapshot(
         is_empty=is_empty,
@@ -880,23 +926,31 @@ def parse_cart_view(html: str) -> CartSnapshot:
     )
 
 
+def match_gateway_preference(non_cc_gateways: list[str], preference: str) -> str | None:
+    """Resolve a gateway preference (e.g. 'alipay' -> 'antom_alipay_cn', 'stripe' -> 'stripe_next')."""
+    pref = (preference or "").strip().lower()
+    if not pref or not non_cc_gateways:
+        return None
+    for g in non_cc_gateways:
+        if g.lower() == pref:
+            return g
+    for g in non_cc_gateways:
+        g_low = g.lower()
+        tokens = [t for t in re.split(r"[^a-z0-9]+", g_low) if t]
+        if g_low.startswith(pref) or pref in tokens:
+            return g
+    return None
+
+
 def _select_preferred_gateway(non_cc_gateways: list[str]) -> str | None:
     if not non_cc_gateways:
         return None
-    lower_to_actual = {g.lower(): g for g in non_cc_gateways}
-
-    # 1. Exact priority order match
+    # Single priority loop so higher-priority token matches (e.g. 'antom_alipay_cn' for 'alipay',
+    # 'stripe_next' for 'stripe') beat lower-priority exact matches (e.g. 'banktransfer').
     for pref in PREFERRED_GATEWAY_ORDER:
-        if pref in lower_to_actual:
-            return lower_to_actual[pref]
-
-    # 2. Prefix / word token priority match (e.g. 'alipay_cn' -> 'alipay')
-    for pref in PREFERRED_GATEWAY_ORDER:
-        for g in non_cc_gateways:
-            g_low = g.lower()
-            if g_low.startswith(pref) or pref in re.split(r"[_-]+", g_low):
-                return g
-
+        matched = match_gateway_preference(non_cc_gateways, pref)
+        if matched is not None:
+            return matched
     return non_cc_gateways[0]
 
 
@@ -934,7 +988,22 @@ def parse_checkout_page(html: str) -> CheckoutPageSnapshot:
     """Parse WHMCS `/cart.php?a=checkout` DOM into CheckoutPageSnapshot."""
     soup = BeautifulSoup(html or "", "lxml")
 
-    is_logged_in = soup.select_one('a[href*="logout.php"], a[href$="/logout"]') is not None
+    has_logout_link = (
+        soup.select_one(
+            'a[href*="logout.php"], a[href$="/logout"], a[href*="rp=/logout"], '
+            'a[href*="action=logout"], a[href*="dologout"]'
+        )
+        is not None
+    )
+    cust_type_inp = soup.select_one('input#inputCustType, input[name="custtype"]')
+    email_inp = soup.select_one('input#inputEmail, input[name="email"]')
+    has_existing_customer_session = (
+        cust_type_inp is not None
+        and str(cust_type_inp.get("value") or "").strip().lower() == "existing"
+        and email_inp is not None
+        and "@" in str(email_inp.get("value") or "")
+    )
+    is_logged_in = has_logout_link or has_existing_customer_session
     checkout_form = soup.select_one("#frmCheckout")
     has_checkout_form = checkout_form is not None
     scope = checkout_form or soup
@@ -973,28 +1042,48 @@ def parse_checkout_page(html: str) -> CheckoutPageSnapshot:
 
     full_credit_el = soup.select_one("#spanFullCredit")
     partial_credit_el = soup.select_one("#spanUseCredit")
-    has_full_credit = full_credit_el is not None and not _is_element_hidden(full_credit_el)
-    has_partial_credit = partial_credit_el is not None and not _is_element_hidden(partial_credit_el)
+    use_full_credit_inp = soup.select_one("#useFullCreditOnCheckout")
+    use_partial_credit_inp = soup.select_one("#useCreditOnCheckout")
+    has_full_credit = (full_credit_el is not None and not _is_element_hidden(full_credit_el)) or (
+        use_full_credit_inp is not None and not _is_element_hidden(use_full_credit_inp)
+    )
+    has_partial_credit = (
+        not has_full_credit
+        and (
+            (partial_credit_el is not None and not _is_element_hidden(partial_credit_el))
+            or (use_partial_credit_inp is not None and not _is_element_hidden(use_partial_credit_inp))
+        )
+    )
     has_skip_credit_option = soup.select_one("#skipCreditOnCheckout") is not None
-    has_use_credit_option = soup.select_one("#useCreditOnCheckout") is not None
+    has_use_credit_option = (use_full_credit_inp is not None) or (use_partial_credit_inp is not None)
 
     credit_available_usd: Decimal | None = None
-    for credit_el in (full_credit_el if has_full_credit else None, partial_credit_el if has_partial_credit else None):
-        if credit_el is not None:
+    credit_candidates: list[Tag | None] = [
+        full_credit_el if has_full_credit else None,
+        partial_credit_el if has_partial_credit else None,
+        soup.select_one("#applyCreditContainer"),
+    ]
+    for credit_el in credit_candidates:
+        if credit_el is not None and not _is_element_hidden(credit_el):
             credit_txt = _clean_text(credit_el.get_text(" ", strip=True))
             m_cred = re.search(
-                r"(?:balance\s+of|credit(?:\s+balance)?\s*[:of]*)\s*(?:\$\s*|USD\s*)(\d+(?:,\d{3})*(?:\.\d{1,2})?)",
+                r"(?:balance\s+of|credit(?:\s+balance)?\s*[:of]*)\s*(?:\$\s*|USD\s*)((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?)",
                 credit_txt,
                 re.IGNORECASE,
             )
             if m_cred:
                 credit_available_usd = _parse_money_decimal(m_cred.group(1))
-            elif credit_available_usd is None:
+            elif credit_available_usd is None and credit_el in (full_credit_el, partial_credit_el):
                 credit_available_usd = _parse_money_decimal(credit_txt)
             if credit_available_usd is not None:
                 break
 
-    total_el = soup.select_one("#totalCartPrice") or soup.select_one("#totalDueToday")
+    total_el = (
+        soup.select_one("#totalCartPrice")
+        or soup.select_one("#totalDueToday")
+        or soup.select_one(".total-price-num.checkout")
+        or soup.select_one(".total-price-num")
+    )
     total_raw = _clean_text(total_el.get_text(" ", strip=True)) if total_el is not None else ""
     total_due_usd = _parse_money_decimal(total_raw) if total_raw else None
 
@@ -1042,7 +1131,7 @@ def parse_order_confirmation(html: str, final_url: str = "") -> OrderConfirmatio
 
     if dmit_order_id is None:
         m_ord = re.search(
-            r"Order\s+Number(?:\s+is)?\s*[:#]?\s*([0-9]{3,24})\b",
+            r"(?:Order\s+Number(?:\s+is)?\s*[:#]?\s*|Order\s*#\s*)([0-9]{3,24})\b",
             _clean_text(soup.get_text(" ", strip=True)),
             re.IGNORECASE,
         )
@@ -1113,6 +1202,74 @@ def parse_order_confirmation(html: str, final_url: str = "") -> OrderConfirmatio
         is_paid=is_paid,
         invoice_status_raw=invoice_status_raw,
     )
+
+
+def extract_visible_validation_error(html: str) -> str:
+    """Extract visible WHMCS validation or gateway error text from configure/checkout DOM."""
+    if not html:
+        return ""
+    soup = BeautifulSoup(html, "lxml")
+    selectors = (
+        "#containerProductValidationErrors",
+        ".gateway-errors",
+        "#dmitSshKeyClientError",
+        ".alert-danger",
+        ".error-heading",
+    )
+    messages: list[str] = []
+    for sel in selectors:
+        for node in soup.select(sel):
+            if _is_element_hidden(node):
+                continue
+            if node.get("id") == "generatePwLengthError":
+                continue
+            if node.find_parent(id="frmGeneratePassword") is not None:
+                continue
+            if node.get("id") == "containerProductValidationErrors":
+                err_list = node.select_one("#containerProductValidationErrorsList")
+                if err_list is not None:
+                    li_texts = [
+                        _clean_text(li.get_text(" ", strip=True))
+                        for li in err_list.select("li")
+                        if _clean_text(li.get_text(" ", strip=True))
+                    ]
+                    if not li_texts:
+                        continue
+                    joined_li = "; ".join(li_texts)
+                    if joined_li not in messages:
+                        messages.append(joined_li)
+                    continue
+            txt = _clean_text(node.get_text(" ", strip=True))
+            if txt and txt not in messages:
+                messages.append(txt)
+    return " | ".join(messages)
+
+
+def extract_latest_unpaid_invoice_id(html: str) -> str | None:
+    """Extract the highest (newest) Unpaid invoice ID from `/clientarea.php?action=invoices` DOM."""
+    if not html:
+        return None
+    soup = BeautifulSoup(html, "lxml")
+    inv_re = re.compile(r"viewinvoice\.php\?(?:[^\"'\s<>#]*&)?id=(\d+)\b", re.IGNORECASE)
+    unpaid_ids: list[int] = []
+
+    for row in soup.select("table tbody tr, .invoice-item, .table-invoices tr"):
+        if _is_element_hidden(row):
+            continue
+        row_txt = _clean_text(row.get_text(" ", strip=True)).lower()
+        has_unpaid = (
+            row.select_one(".status-unpaid, .label-unpaid, .unpaid") is not None
+            or bool(re.search(r"\bunpaid\b|未付|待付", row_txt))
+        )
+        if not has_unpaid:
+            continue
+        row_raw = html_lib.unescape(str(row))
+        for m in inv_re.finditer(row_raw):
+            unpaid_ids.append(int(m.group(1)))
+
+    if not unpaid_ids:
+        return None
+    return str(max(unpaid_ids))
 
 
 def mask_email(email: str) -> str:
@@ -1210,11 +1367,11 @@ def parse_clientarea_account(html: str) -> AccountSnapshot:
         for pattern in (
             re.compile(
                 r"(?:Available\s+Credit(?:\s+Balance)?|Credit\s+Balance|Account\s+Credit|You\s+have\s+a\s+credit\s+balance\s+of)"
-                r"\s*[:\-]?\s*(?:\$\s*|USD\s*)(\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)",
+                r"\s*[:\-]?\s*(?:\$\s*|USD\s*)((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?)",
                 re.IGNORECASE,
             ),
             re.compile(
-                r"(?:\$\s*)(\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)\s*(?:USD\s+)?(?:Available\s+)?Credit\s+Balance",
+                r"(?:\$\s*)((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?)\s*(?:USD\s+)?(?:Available\s+)?Credit\s+Balance",
                 re.IGNORECASE,
             ),
         ):

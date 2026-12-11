@@ -339,6 +339,12 @@ class _NavigationCapture:
     seen_loader_ids: set[str] = field(default_factory=set)
 
 
+_INVOICE_URL_CAPTURE_RE = re.compile(
+    r"(https?://[^\s\"'<>]+/viewinvoice\.php\?(?:[^\"'\s<>#]*&)?id=\d+|/?viewinvoice\.php\?(?:[^\"'\s<>#]*&)?id=\d+)",
+    re.IGNORECASE,
+)
+
+
 class CheckoutPageContext:
     """Exclusive page/tab interaction handle passed into run_exclusive_checkout(task_fn)."""
 
@@ -352,6 +358,7 @@ class CheckoutPageContext:
         self.browser = browser
         self.tab = tab
         self.base_url = engine.dmit_base_url
+        self.last_seen_invoice_url: str = ""
 
     async def goto(self, url: str, *, timeout_s: float = 20.0) -> RawPageSnapshot:
         """Navigate within the already-acquired exclusive checkout lock."""
@@ -395,38 +402,152 @@ class CheckoutPageContext:
         *,
         timeout_s: float = 15.0,
     ) -> bool:
-        """Click a submit/link element and wait for any resulting page navigation to complete."""
+        """Click a submit/link element and wait for resulting navigation (including AJAX-then-redirect) or validation error."""
         await self._engine._ensure_tab_network_enabled(self.tab)
         load_done = asyncio.Event()
+        nav_started = False
+        doc_response_seen = False
+
+        def _record_maybe_invoice_url(candidate: str) -> None:
+            if not candidate:
+                return
+            m = _INVOICE_URL_CAPTURE_RE.search(candidate)
+            if m:
+                self.last_seen_invoice_url = m.group(1)
+
+        def _on_request(event: uc.cdp.network.RequestWillBeSent) -> None:
+            nonlocal nav_started
+            req_url = str(getattr(event.request, "url", "") or "")
+            _record_maybe_invoice_url(req_url)
+            if event.type_ == uc.cdp.network.ResourceType.DOCUMENT:
+                nav_started = True
+            redir = getattr(event, "redirect_response", None)
+            if redir is not None:
+                _record_maybe_invoice_url(str(getattr(redir, "url", "") or ""))
+                headers = getattr(redir, "headers", None) or {}
+                for hk, hv in headers.items():
+                    if str(hk).lower() == "location":
+                        _record_maybe_invoice_url(str(hv))
+
+        def _on_response(event: uc.cdp.network.ResponseReceived) -> None:
+            nonlocal doc_response_seen
+            resp_url = str(getattr(event.response, "url", "") or "")
+            _record_maybe_invoice_url(resp_url)
+            headers = getattr(event.response, "headers", None) or {}
+            for hk, hv in headers.items():
+                if str(hk).lower() == "location":
+                    _record_maybe_invoice_url(str(hv))
+            if event.type_ == uc.cdp.network.ResourceType.DOCUMENT:
+                doc_response_seen = True
 
         def _on_load(_event: uc.cdp.page.LoadEventFired) -> None:
             load_done.set()
 
+        self.tab.add_handler(uc.cdp.network.RequestWillBeSent, _on_request)
+        self.tab.add_handler(uc.cdp.network.ResponseReceived, _on_response)
         self.tab.add_handler(uc.cdp.page.LoadEventFired, _on_load)
         try:
-            before_url = await self.evaluate("window.location.href || ''")
+            before_url = str(await self.evaluate("window.location.href || ''") or "")
             clicked = await self.click(selector)
             if not clicked:
                 return False
-            try:
-                await asyncio.wait_for(load_done.wait(), timeout=min(timeout_s, 3.0))
-            except TimeoutError:
-                after_url = await self.evaluate("window.location.href || ''")
-                if after_url != before_url:
-                    await asyncio.sleep(0.1)
+
+            loop = asyncio.get_running_loop()
+            started_at = loop.time()
+            deadline = started_at + max(0.5, float(timeout_s))
+
+            while True:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    break
+                try:
+                    await asyncio.wait_for(
+                        load_done.wait(),
+                        timeout=min(0.25, remaining),
+                    )
+                    # Allow brief settle in case WHMCS completion page triggers an immediate JS redirect
+                    await asyncio.sleep(0.15)
+                    break
+                except TimeoutError:
+                    try:
+                        probe_raw = await self.evaluate(
+                            """JSON.stringify((() => {
+                                const href = window.location.href || '';
+                                const rs = document.readyState || '';
+                                const jqBusy = Boolean(window.jQuery && Number(window.jQuery.active || 0) > 0);
+                                let hasErr = false;
+                                if (!jqBusy) {
+                                    for (const sel of ['#containerProductValidationErrors', '.gateway-errors', '#dmitSshKeyClientError', '#frmCheckout .alert-danger']) {
+                                        for (const n of document.querySelectorAll(sel)) {
+                                            if (n.id === 'generatePwLengthError' || n.closest('#frmGeneratePassword')) continue;
+                                            if (n.classList.contains('hidden') || n.classList.contains('d-none') || n.hasAttribute('hidden')) continue;
+                                            const st = window.getComputedStyle(n);
+                                            if (st.display === 'none' || st.visibility === 'hidden') continue;
+                                            if (n.id === 'containerProductValidationErrors') {
+                                                const ul = n.querySelector('#containerProductValidationErrorsList');
+                                                if (ul) {
+                                                    const hasLi = Array.from(ul.querySelectorAll('li')).some(li => (li.innerText || '').trim().length > 0);
+                                                    if (!hasLi) continue;
+                                                }
+                                            }
+                                            if ((n.innerText || '').trim().length > 0) {
+                                                hasErr = true;
+                                                break;
+                                            }
+                                        }
+                                        if (hasErr) break;
+                                    }
+                                }
+                                return { href, rs, jqBusy, hasErr };
+                            })())"""
+                        )
+                        probe = json.loads(probe_raw) if isinstance(probe_raw, str) and probe_raw else {}
+                    except Exception:
+                        continue
+
+                    cur_href = str(probe.get("href") or "")
+                    cur_rs = str(probe.get("rs") or "")
+                    jq_busy = bool(probe.get("jqBusy"))
+                    _record_maybe_invoice_url(cur_href)
+
+                    if doc_response_seen and cur_rs == "complete" and not jq_busy:
+                        await asyncio.sleep(0.1)
+                        break
+                    if cur_href and cur_href != before_url and cur_rs == "complete":
+                        await asyncio.sleep(0.15)
+                        break
+                    if (
+                        not nav_started
+                        and not jq_busy
+                        and (loop.time() - started_at) >= 0.45
+                        and bool(probe.get("hasErr"))
+                    ):
+                        break
             return True
         finally:
+            self.tab.remove_handler(uc.cdp.network.RequestWillBeSent, _on_request)
+            self.tab.remove_handler(uc.cdp.network.ResponseReceived, _on_response)
             self.tab.remove_handler(uc.cdp.page.LoadEventFired, _on_load)
 
     async def set_value(self, selector: str, value: str) -> bool:
-        """Set input/select value and dispatch input + change events."""
+        """Set input/select/textarea value and dispatch both native and jQuery input + change events."""
         sel_json = json.dumps(selector)
         val_json = json.dumps(value)
         result = await self.evaluate(
             f"""(() => {{
                 const el = document.querySelector({sel_json});
                 if (!el) return false;
+                if (el.id === 'dmitSshKey' && el.readOnly) {{
+                    const pasteCard = document.querySelector('#dmitSshKeySection .dmit-key-method[data-method="paste"]');
+                    if (pasteCard) pasteCard.click();
+                    el.readOnly = false;
+                }}
                 el.value = {val_json};
+                if (window.jQuery) {{
+                    try {{
+                        window.jQuery(el).val({val_json}).trigger('input').trigger('change');
+                    }} catch (_e) {{}}
+                }}
                 el.dispatchEvent(new Event('input', {{ bubbles: true }}));
                 el.dispatchEvent(new Event('change', {{ bubbles: true }}));
                 return true;
@@ -435,19 +556,41 @@ class CheckoutPageContext:
         return bool(result)
 
     async def set_checked(self, selector: str, checked: bool = True) -> bool:
-        """Set checkbox/radio checked state and dispatch change/click events."""
+        """Set checkbox/radio checked state supporting both WHMCS jQuery iCheck wrappers and native inputs."""
         sel_json = json.dumps(selector)
         chk_json = "true" if checked else "false"
+        icheck_cmd = json.dumps("check" if checked else "uncheck")
         result = await self.evaluate(
             f"""(() => {{
                 const el = document.querySelector({sel_json});
                 if (!el) return false;
-                if (Boolean(el.checked) !== {chk_json}) {{
+                const want = {chk_json};
+                if (window.jQuery && window.jQuery.fn && typeof window.jQuery.fn.iCheck === 'function') {{
+                    const $el = window.jQuery(el);
+                    const hasWrapper = Boolean(
+                        $el.data('iCheck')
+                        || (el.parentElement && /icheckbox|iradio/i.test(el.parentElement.className || ''))
+                    );
+                    if (hasWrapper) {{
+                        try {{
+                            $el.iCheck({icheck_cmd});
+                        }} catch (_e) {{}}
+                    }}
+                }}
+                if (Boolean(el.checked) !== want) {{
                     el.click();
                 }}
-                if (Boolean(el.checked) !== {chk_json}) {{
-                    el.checked = {chk_json};
+                if (Boolean(el.checked) !== want) {{
+                    el.checked = want;
                     el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                }}
+                if (want && el.name === 'paymentmethod') {{
+                    const container = document.getElementById('paymentGatewaysContainer');
+                    if (container) {{
+                        container.querySelectorAll('.radio-inline').forEach(span => span.classList.remove('active'));
+                        const ownSpan = el.closest('.radio-inline');
+                        if (ownSpan) ownSpan.classList.add('active');
+                    }}
                 }}
                 return true;
             }})()"""

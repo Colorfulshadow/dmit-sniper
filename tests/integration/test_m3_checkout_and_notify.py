@@ -939,3 +939,169 @@ async def test_telegram_bot_whitelist_forwarded_link_and_m3_rest_apis(
     finally:
         await bot.stop()
         await tg_client.aclose()
+
+
+async def test_seed_repairs_truncated_four_digit_prices_and_checkout_recovers_external_gateway_invoice(
+    tmp_path: Path,
+) -> None:
+    """Verify startup DB repair of truncated 4-digit prices & external payment gateway redirect invoice recovery."""
+    from backend.infra.db.models import ProductModel
+
+    settings = Settings(
+        DATA_DIR=tmp_path / "repair_data",
+        ADMIN_USERNAME="admin",
+        ADMIN_PASSWORD="RepairTestPassword!2026",
+        DMIT_BASE_URL="http://127.0.0.1:18080",
+        BROWSER_AUTO_START=False,
+        ENABLE_LIVE_ORDERS=True,
+        GLOBAL_DAILY_ORDER_LIMIT=5,
+    )
+    settings.ensure_master_key()
+    await run_startup_migrations(settings)
+    db = DatabaseManager(settings)
+    secret_mgr = SecretManager.from_settings(settings)
+
+    try:
+        # 1. Insert a corrupted product row simulating old regex bug ($1798.80 truncated to 179.00, score 94)
+        async with db.session() as session:
+            session.add(
+                ProductModel(
+                    pid=125,
+                    name="HKG.AN5.Pro.MINI",
+                    is_special=True,
+                    probe_tier="watchlist",
+                    stock_status="in_stock",
+                    region_code="HKG",
+                    line_tier="pro",
+                    cpu_cores=4.0,
+                    ram_gb=4.0,
+                    disk_gb=80.0,
+                    traffic_gb=1500.0,
+                    port_gbps=1.0,
+                    raw_specs="4 vCPU · 4 GB RAM · 80 GB SSD · 1500 GB · 1 Gbps",
+                    cycles_json=json.dumps(
+                        {
+                            "monthly": {
+                                "cycle": "monthly",
+                                "raw_label": "$149.90 USD Monthly",
+                                "order_usd": "149.90",
+                                "annual_usd": "1798.80",
+                            },
+                            "annually": {
+                                "cycle": "annually",
+                                "raw_label": "$1798.80 USD Annually",
+                                "order_usd": "179.00",
+                                "annual_usd": "179.00",
+                            },
+                        }
+                    ),
+                    min_annual_usd=179.0,
+                    best_cycle="annually",
+                    value_score=94,
+                    value_grade="S",
+                )
+            )
+
+        # Running seed_database MUST repair PID 125 back to $1798.80 and downgrade its inflated score!
+        async with db.session() as session:
+            seed_res = await seed_database(session, settings, secret_mgr)
+            assert 125 in seed_res["repaired_cycle_pids"]
+
+        async with db.session() as session:
+            p125 = await session.get(ProductModel, 125)
+            assert p125 is not None
+            repaired_cycles = json.loads(p125.cycles_json)
+            assert repaired_cycles["annually"]["order_usd"] == "1798.80"
+            assert repaired_cycles["annually"]["annual_usd"] == "1798.80"
+            assert p125.min_annual_usd == 1798.80
+            assert p125.value_score < 60
+            assert p125.value_grade == "C"
+
+        # 2. Simulate DMIT dmit_cart_2020 checkout redirecting to external Alipay URL after #btnCompleteOrder
+        class _ExternalRedirectBrowser(FakeWhmcsBrowser):
+            def _render_url(self, url: str) -> tuple[str, str, int]:
+                parsed = urlsplit(url)
+                qs = parse_qs(parsed.query)
+                if parsed.path == "/clientarea.php" and (qs.get("action") or [""])[0] == "invoices":
+                    return (
+                        """<html><body><table><tbody>
+                        <tr onclick="clickableSafeRedirect(event, 'viewinvoice.php?id=991234', false)">
+                          <td>991234</td><td>$49.90 USD</td><td><span class="status status-unpaid">Unpaid</span></td>
+                        </tr>
+                        </tbody></table></body></html>""",
+                        url,
+                        200,
+                    )
+                if (qs.get("a") or [""])[0] == "view" and self.state.cart_items:
+                    _pid, title, _cyc, pr = self.state.cart_items[0]
+                    return (
+                        f"""<html><body>
+                        <div class="view-cart-box">
+                          <div class="product-name">{title}<div class="btns"><a href="/cart.php?a=confproduct&i=0">Edit</a></div></div>
+                          <div class="cart-box-bottom"><div class="cart-box-price"><div class="price-text">${pr} USD Annually</div></div></div>
+                        </div>
+                        <div class="view-cart-items"></div>
+                        <span id="recurring"><span id="recurringAnnually"><span class="cost">${pr} USD</span> Annually</span></span>
+                        <span class="hidden" id="totalDueToday">${pr} USD</span>
+                        <a id="checkout" href="/cart.php?a=checkout">Checkout</a>
+                        </body></html>""",
+                        url,
+                        200,
+                    )
+                if (qs.get("a") or [""])[0] == "checkout":
+                    pr = self.state.cart_items[0][3] if self.state.cart_items else "49.90"
+                    return (
+                        f"""<html><body><a href="/logout.php">Logout</a>
+                        <form id="frmCheckout">
+                          <input type="radio" name="paymentmethod" value="stripe_next" />
+                          <input type="radio" name="paymentmethod" value="antom_alipay_cn" />
+                          <input type="radio" name="paymentmethod" value="banktransfer" />
+                          <span class="hidden" id="totalDueToday">${pr} USD</span>
+                          <input type="checkbox" id="accepttos" name="accepttos" />
+                          <button type="submit" id="btnCompleteOrder">Complete Order</button>
+                        </form></body></html>""",
+                        url,
+                        200,
+                    )
+                return super()._render_url(url)
+
+            async def run_exclusive_checkout(self, task_fn: Callable[[Any], Any]) -> dict[str, Any]:
+                base_ctx = _FakeCheckoutCtx(self)
+                orig_click = base_ctx.click_and_wait_navigation
+
+                async def _redir_click(selector: str, *, timeout_s: float = 15.0) -> bool:
+                    if selector == "#btnCompleteOrder":
+                        self.state.submit_clicks += 1
+                        self.state.cart_items.clear()
+                        self.state.current_url = "https://payment.antom.com/checkout/pay?token=xyz"
+                        self.state.current_html = "<html><body>Scan Alipay QR Code</body></html>"
+                        return True
+                    return await orig_click(selector, timeout_s=timeout_s)
+
+                base_ctx.click_and_wait_navigation = _redir_click  # type: ignore[method-assign]
+                return await task_fn(base_ctx)
+
+        whmcs_state = FakeWhmcsState(partial_credit=False, full_credit=False)
+        ext_browser = _ExternalRedirectBrowser(whmcs_state)
+        checkout = CheckoutOrchestrator(
+            db=db,
+            browser=ext_browser,
+            settings=settings,
+            secret_manager=secret_mgr,
+            event_bus=AsyncEventBus(),
+        )
+        order = await checkout.enqueue_snipe(
+            pid=186,
+            mode="auto_buy",
+            trigger_source="tg_command",
+            max_order_usd="55.00",
+        )
+        assert order is not None
+        assert order.status == "completed"
+        assert order.gateway_code == "antom_alipay_cn"
+        assert order.dmit_invoice_id == "991234"
+        assert order.invoice_url == "http://127.0.0.1:18080/viewinvoice.php?id=991234"
+        assert whmcs_state.selected_gateway == "antom_alipay_cn"
+    finally:
+        await db.dispose()
+

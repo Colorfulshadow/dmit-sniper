@@ -33,12 +33,13 @@ CYCLE_ORDER: tuple[BillingCycle, ...] = (
 
 _CENT = Decimal("0.01")
 _NON_USD_RE = re.compile(r"(?:€|£|¥|\b(?:EUR|GBP|HKD|CNY|RMB|JPY|CAD|AUD)\b)", re.IGNORECASE)
+_USD_NUM_PATTERN = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,4})?"
 _USD_AMOUNT_RE = re.compile(
-    r"(?:\$\s*|USD\s*)(\d{1,3}(?:,\d{3})*(?:\.\d{1,4})?|\d+(?:\.\d{1,4})?)"
-    r"|(\d{1,3}(?:,\d{3})*(?:\.\d{1,4})?|\d+(?:\.\d{1,4})?)\s*USD\b",
+    rf"(?:\$\s*|USD\s*)({_USD_NUM_PATTERN})(?![\d,])"
+    rf"|(?<![\d,])({_USD_NUM_PATTERN})\s*USD\b",
     re.IGNORECASE,
 )
-_PURE_NUMERIC_RE = re.compile(r"^\s*(\d+(?:,\d{3})*(?:\.\d+)?)\s*$")
+_PURE_NUMERIC_RE = re.compile(r"^\s*((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*$")
 
 _STARTING_FROM_MARKERS: tuple[str, ...] = (
     "starting from",
@@ -489,8 +490,8 @@ def _extract_usd_amount(raw_label: str) -> Decimal | None:
     if m_pure:
         return _to_decimal(m_pure.group(1))
 
-    # Fallback for strings like "Annually 49.90" where decimal part is explicit
-    m_dec = re.search(r"(?<!\d)(\d{1,4}(?:,\d{3})*\.\d{1,2})(?!\d)", raw_label)
+    # Fallback for strings like "Annually 49.90" or "Annually 1798.80" where decimal part is explicit
+    m_dec = re.search(r"(?<![\d,])((?:\d{1,3}(?:,\d{3})+|\d+)\.\d{1,2})(?![\d,])", raw_label)
     if m_dec:
         return _to_decimal(m_dec.group(1))
     return None
