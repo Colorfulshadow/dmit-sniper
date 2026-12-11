@@ -3,7 +3,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: dmit-sniper:1.2.0
+    image: dmit-sniper:1.2.1
     container_name: dmit-sniper
     init: true
     shm_size: 512mb
