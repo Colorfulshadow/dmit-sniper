@@ -50,6 +50,16 @@ def _platform_name() -> str:
     return "windows" if sys.platform.startswith("win") else "linux"
 
 
+def _format_exception(exc: BaseException) -> str:
+    detail = str(exc).strip()
+    exc_name = type(exc).__name__
+    if not detail:
+        return exc_name
+    if detail.startswith(exc_name):
+        return detail
+    return f"{exc_name}: {detail}"
+
+
 class SessionGuard:
     """Monitors browser session health, immediately trips polling circuit breaker on gates, and coordinates recovery."""
 
@@ -64,6 +74,9 @@ class SessionGuard:
         alert_after_strikes: int = 2,
         cf_checkbox_template_path: str = "data/cf_checkbox.png",
         cf_checkbox_threshold: float = 0.80,
+        cf_checkbox_initial_delay_s: float = 1.5,
+        cf_checkbox_poll_interval_s: float = 1.0,
+        cf_checkbox_max_attempts: int = 8,
     ) -> None:
         self.db = db
         self.browser = browser
@@ -77,6 +90,9 @@ class SessionGuard:
         self.alert_after_strikes: int = max(1, int(alert_after_strikes))
         self.cf_checkbox_template_path: str = cf_checkbox_template_path
         self.cf_checkbox_threshold: float = float(cf_checkbox_threshold)
+        self.cf_checkbox_initial_delay_s: float = max(0.0, float(cf_checkbox_initial_delay_s))
+        self.cf_checkbox_poll_interval_s: float = max(0.2, float(cf_checkbox_poll_interval_s))
+        self.cf_checkbox_max_attempts: int = max(1, int(cf_checkbox_max_attempts))
 
         self._circuit_open: bool = False
         self._health_status: str = "unconfigured"
@@ -150,30 +166,66 @@ class SessionGuard:
         png_bytes: bytes,
         template_path: str,
         threshold: float = 0.80,
-    ) -> tuple[float, float, float] | None:
-        """Run OpenCV template matching in a worker thread; return (cx, cy, score) or None."""
+    ) -> tuple[float, float, float, float] | None:
+        """Run multi-scale grayscale (+ inverted-theme) OpenCV matching; return (cx, cy, score, scale) or None."""
         img_arr = np.frombuffer(png_bytes, dtype=np.uint8)
-        screen = cv2.imdecode(img_arr, cv2.IMREAD_COLOR)
-        template = cv2.imread(template_path, cv2.IMREAD_COLOR)
+        screen = cv2.imdecode(img_arr, cv2.IMREAD_GRAYSCALE)
+        template = cv2.imread(template_path, cv2.IMREAD_GRAYSCALE)
         if screen is None or template is None:
             return None
 
         sh, sw = screen.shape[:2]
         th, tw = template.shape[:2]
-        if sh < th or sw < tw:
+
+        # Cover 1x Xvfb (~0.45x-0.55x of a 2x Windows template) through high-DPI scales
+        scales = (
+            0.40, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70, 0.75,
+            0.80, 0.85, 0.90, 0.95, 1.00, 1.05, 1.10, 1.15, 1.20,
+        )
+
+        best_score = -1.0
+        best_match: tuple[float, float, float, float] | None = None
+
+        for scale in scales:
+            rw = max(1, int(round(tw * scale)))
+            rh = max(1, int(round(th * scale)))
+            if rw < 12 or rh < 12 or rh > sh or rw > sw:
+                continue
+
+            if scale == 1.0:
+                resized = template
+            else:
+                interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR
+                resized = cv2.resize(template, (rw, rh), interpolation=interp)
+
+            res = cv2.matchTemplate(screen, resized, cv2.TM_CCOEFF_NORMED)
+            min_val, max_val, min_loc, max_loc = cv2.minMaxLoc(res)
+
+            # TM_CCOEFF_NORMED(I, 255 - T) == -TM_CCOEFF_NORMED(I, T),
+            # so -min_val naturally handles light/dark theme inversion.
+            if max_val >= -min_val:
+                score, loc = float(max_val), max_loc
+            else:
+                score, loc = float(-min_val), min_loc
+
+            if score > best_score:
+                best_score = score
+                cx = loc[0] + rw / 2.0
+                cy = loc[1] + rh / 2.0
+                best_match = (cx, cy, score, scale)
+
+        if best_match is None or best_score < threshold:
+            logger.debug(
+                "CF checkbox best multi-scale score=%.3f below threshold=%.2f",
+                best_score,
+                threshold,
+            )
             return None
 
-        res = cv2.matchTemplate(screen, template, cv2.TM_CCOEFF_NORMED)
-        _, max_val, _, max_loc = cv2.minMaxLoc(res)
-        if max_val < threshold:
-            return None
-
-        cx = max_loc[0] + tw / 2.0
-        cy = max_loc[1] + th / 2.0
-        return cx, cy, float(max_val)
+        return best_match
 
     async def _try_solve_cf_checkbox(self) -> bool:
-        """Capture current viewport via CDP, locate CF checkbox with OpenCV, and click it."""
+        """Poll viewport via CDP until Turnstile checkbox renders, locate with OpenCV, and click it."""
         template_path = self.cf_checkbox_template_path
         if not Path(template_path).is_file():
             logger.debug("CF checkbox template not found at %s; skipping auto-click", template_path)
@@ -181,27 +233,43 @@ class SessionGuard:
 
         async def _solve_task(ctx: Any) -> dict[str, Any]:
             tab = ctx.tab
-            b64_data = await tab.send(uc.cdp.page.capture_screenshot(format_="png"))
-            png_bytes = base64.b64decode(b64_data)
+            dpr = float(await ctx.evaluate("window.devicePixelRatio || 1") or 1.0)
 
-            matched = await asyncio.to_thread(
-                self._match_checkbox_sync,
-                png_bytes,
-                template_path,
-                self.cf_checkbox_threshold,
-            )
+            if self.cf_checkbox_initial_delay_s > 0:
+                await asyncio.sleep(self.cf_checkbox_initial_delay_s)
+
+            matched: tuple[float, float, float, float] | None = None
+            for attempt in range(1, self.cf_checkbox_max_attempts + 1):
+                b64_data = await tab.send(uc.cdp.page.capture_screenshot(format_="png"))
+                png_bytes = base64.b64decode(b64_data)
+
+                matched = await asyncio.to_thread(
+                    self._match_checkbox_sync,
+                    png_bytes,
+                    template_path,
+                    self.cf_checkbox_threshold,
+                )
+                if matched:
+                    break
+                if attempt < self.cf_checkbox_max_attempts:
+                    await asyncio.sleep(self.cf_checkbox_poll_interval_s)
+
             if not matched:
-                logger.info("CF checkbox template not matched on current viewport")
+                logger.info(
+                    "CF checkbox template not matched after %d attempts (dpr=%.2f)",
+                    self.cf_checkbox_max_attempts,
+                    dpr,
+                )
                 return {"clicked": False}
 
-            px_x, px_y, score = matched
-            dpr = float(await ctx.evaluate("window.devicePixelRatio || 1") or 1.0)
+            px_x, px_y, score, scale = matched
             target_x = (px_x / dpr) + random.uniform(-3.0, 3.0)
             target_y = (px_y / dpr) + random.uniform(-3.0, 3.0)
 
             logger.info(
-                "Matched CF checkbox (score=%.3f, dpr=%.2f) at (%.1f, %.1f); clicking...",
+                "Matched CF checkbox (score=%.3f, scale=%.2fx, dpr=%.2f) at (%.1f, %.1f); clicking...",
                 score,
+                scale,
                 dpr,
                 target_x,
                 target_y,
@@ -589,13 +657,16 @@ class SessionGuard:
                 if not isinstance(inspected, dict) or "health_status" not in inspected:
                     inspected = await self._inspect_via_page_fetch()
             except Exception as exc:
-                logger.warning("inspect_account failed, falling back / marking error: %s", exc)
+                logger.warning(
+                    "inspect_account failed, falling back / marking error: %s",
+                    _format_exception(exc),
+                )
                 try:
                     inspected = await self._inspect_via_page_fetch()
                 except Exception as inner_exc:
                     return await self.trip_gate(
                         status="proxy_error",
-                        gate_reason=str(inner_exc)[:300],
+                        gate_reason=_format_exception(inner_exc)[:300],
                         from_auto_probe=auto_probe,
                     )
 

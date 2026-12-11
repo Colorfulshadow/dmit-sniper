@@ -61,10 +61,17 @@ if [[ "${LINUX_ENABLE_XVFB:-true}" == "true" ]]; then
     fi
 fi
 
-echo "[entrypoint] Launching FastAPI / Uvicorn on ${APP_HOST:-0.0.0.0}:${APP_PORT:-8090}..."
+export LOG_LEVEL="${LOG_LEVEL:-INFO}"
+UVICORN_LOG_LEVEL="$(printf '%s' "${LOG_LEVEL}" | tr '[:upper:]' '[:lower:]')"
+if [[ "${UVICORN_LOG_LEVEL}" == "warn" ]]; then
+    UVICORN_LOG_LEVEL="warning"
+fi
+
+echo "[entrypoint] Launching FastAPI / Uvicorn on ${APP_HOST:-0.0.0.0}:${APP_PORT:-8090} (log_level=${LOG_LEVEL})..."
 uvicorn backend.main:app \
     --host "${APP_HOST:-0.0.0.0}" \
-    --port "${APP_PORT:-8090}" &
+    --port "${APP_PORT:-8090}" \
+    --log-level "${UVICORN_LOG_LEVEL}" &
 UVICORN_PID="$!"
 
 wait "${UVICORN_PID}"

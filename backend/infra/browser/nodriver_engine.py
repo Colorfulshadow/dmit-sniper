@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
+import contextlib
 from contextlib import asynccontextmanager
 import ctypes
 from dataclasses import dataclass, field
@@ -22,6 +23,7 @@ from urllib.parse import urlsplit, urlunsplit
 from bs4 import BeautifulSoup
 import nodriver as uc
 import psutil
+import websockets
 
 from backend.config import Settings
 from backend.core.security import mask_email
@@ -147,6 +149,43 @@ def _is_pid_alive(pid: int) -> bool:
         return proc.status() != psutil.STATUS_ZOMBIE
     except psutil.Error:
         return False
+
+
+def _format_cdp_exception(exc: BaseException) -> str:
+    detail = str(exc).strip()
+    exc_name = type(exc).__name__
+    if not detail:
+        return exc_name
+    if detail.startswith(exc_name):
+        return detail
+    return f"{exc_name}: {detail}"
+
+
+def _is_uc_connection_open(conn: Any) -> bool:
+    """Return True when a nodriver `Connection` has an open WebSocket and an active listener task."""
+    ws = getattr(conn, "socket", None)
+    if ws is None:
+        return False
+    if getattr(ws, "close_code", None) is not None:
+        return False
+    ws_state = getattr(ws, "state", None)
+    if ws_state is not None and getattr(ws_state, "name", "") in {"CLOSING", "CLOSED"}:
+        return False
+    listener = getattr(conn, "_listener_task", None)
+    if isinstance(listener, asyncio.Task) and listener.done():
+        return False
+    return True
+
+
+async def _drain_subprocess_stream(reader: asyncio.StreamReader) -> None:
+    """Continuously drain Chromium stdout/stderr pipes so 64 KiB OS pipe buffers never deadlock."""
+    try:
+        while True:
+            chunk = await reader.read(8192)
+            if not chunk:
+                break
+    except (asyncio.CancelledError, Exception):
+        pass
 
 
 _BROWSER_PROC_KEYWORDS = ("chrome", "chromium", "msedge", "brave")
@@ -431,6 +470,9 @@ class NodriverBrowserEngine:
         linux_enable_novnc: bool | None = None,
         xvfb_display: str = ":99",
         proxy_bypass_loopback: bool = True,
+        cdp_command_timeout_s: float = 5.0,
+        cdp_ping_timeout_s: float = 2.5,
+        max_consecutive_timeouts_before_restart: int = 2,
     ) -> None:
         cfg = settings
         resolved_profile = (
@@ -475,14 +517,30 @@ class NodriverBrowserEngine:
         self._proxy_bridge: LocalProxyBridge | None = None
         self._xvfb: XvfbSupervisor | None = None
         self._network_enabled_tabs: set[str] = set()
+        self._cdp_command_timeout_s: float = max(0.1, float(cdp_command_timeout_s))
+        self._cdp_ping_timeout_s: float = max(0.1, float(cdp_ping_timeout_s))
+        self._max_consecutive_timeouts_before_restart: int = max(
+            1,
+            int(max_consecutive_timeouts_before_restart),
+        )
+        self._cdp_unhealthy: bool = False
+        self._consecutive_nav_timeouts: int = 0
+        self._pipe_drain_tasks: list[asyncio.Task[None]] = []
 
     @property
     def is_running(self) -> bool:
-        return (
-            self._browser is not None
-            and self._browser_pid is not None
-            and _is_pid_alive(self._browser_pid)
-        )
+        browser = self._browser
+        if browser is None or self._cdp_unhealthy:
+            return False
+        if self._browser_pid is None or not _is_pid_alive(self._browser_pid):
+            return False
+        subproc = getattr(browser, "_process", None)
+        rc = getattr(subproc, "returncode", None) if subproc is not None else None
+        if isinstance(rc, int):
+            return False
+        if isinstance(browser, uc.Connection) and not _is_uc_connection_open(browser):
+            return False
+        return True
 
     @property
     def browser_pid(self) -> int | None:
@@ -505,175 +563,237 @@ class NodriverBrowserEngine:
                 return True
         return False
 
+    def _start_pipe_drainers(self, subproc: Any) -> None:
+        self._pipe_drain_tasks.clear()
+        if subproc is None:
+            return
+        for stream_name in ("stdout", "stderr"):
+            stream = getattr(subproc, stream_name, None)
+            if isinstance(stream, asyncio.StreamReader):
+                self._pipe_drain_tasks.append(
+                    asyncio.create_task(
+                        _drain_subprocess_stream(stream),
+                        name=f"dmit-chromium-{stream_name}-drain",
+                    )
+                )
+
+    async def _stop_pipe_drainers(self) -> None:
+        tasks = list(self._pipe_drain_tasks)
+        self._pipe_drain_tasks.clear()
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _start_locked(self) -> None:
+        self.user_data_dir.mkdir(parents=True, exist_ok=True)
+        cleanup_stale_profile_locks(self.user_data_dir)
+        self._executable_path = discover_browser_executable(self.configured_executable)
+
+        if sys.platform.startswith("linux") and self.linux_enable_xvfb:
+            self._xvfb = XvfbSupervisor(
+                display=self.xvfb_display,
+                enable_xvfb=self.linux_enable_xvfb,
+            )
+            await self._xvfb.start()
+
+        browser_args: list[str] = [
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-session-crashed-bubble",
+            "--disable-background-networking",
+            "--window-size=1366,900",
+        ]
+        if sys.platform.startswith("linux"):
+            browser_args.append("--disable-dev-shm-usage")
+
+        if self.proxy_url:
+            if LocalProxyBridge.requires_bridge(self.proxy_url):
+                self._proxy_bridge = LocalProxyBridge(self.proxy_url)
+                local_proxy = await self._proxy_bridge.start()
+                browser_args.append(f"--proxy-server={local_proxy}")
+            else:
+                browser_args.append(f"--proxy-server={self.proxy_url}")
+            if not self.proxy_bypass_loopback:
+                browser_args.append("--proxy-bypass-list=<-loopback>")
+
+        use_sandbox = not self._should_disable_sandbox()
+        try:
+            browser = await uc.start(
+                user_data_dir=str(self.user_data_dir.resolve()),
+                headless=False,
+                browser_executable_path=str(self._executable_path),
+                browser_args=browser_args,
+                sandbox=use_sandbox,
+                lang="en-US",
+            )
+        except Exception:
+            if self._proxy_bridge is not None:
+                await self._proxy_bridge.stop()
+                self._proxy_bridge = None
+            if self._xvfb is not None:
+                await self._xvfb.stop()
+                self._xvfb = None
+            raise
+
+        self._browser = browser
+        subproc = getattr(browser, "_process", None)
+        self._browser_pid = getattr(browser, "_process_pid", None) or getattr(
+            subproc, "pid", None
+        )
+        self._start_pipe_drainers(subproc)
+        self._cdp_unhealthy = False
+        self._consecutive_nav_timeouts = 0
+        self._network_enabled_tabs.clear()
+        logger.info(
+            "Started NodriverBrowserEngine (pid=%s, executable=%s, profile=%s)",
+            self._browser_pid,
+            self._executable_path,
+            self.user_data_dir,
+        )
+
+    async def _stop_locked(self) -> None:
+        browser = self._browser
+        root_pid = self._browser_pid
+        self._browser = None
+        self._browser_pid = None
+        self._cdp_unhealthy = False
+        self._consecutive_nav_timeouts = 0
+        self._network_enabled_tabs.clear()
+
+        root_proc: psutil.Process | None = None
+        child_procs: dict[int, psutil.Process] = {}
+        if root_pid is not None and psutil.pid_exists(root_pid):
+            try:
+                root_proc = psutil.Process(root_pid)
+                for child in root_proc.children(recursive=True):
+                    child_procs[child.pid] = child
+            except psutil.Error:
+                root_proc = None
+        elif self.user_data_dir.exists():
+            for holder in find_processes_using_profile(self.user_data_dir):
+                child_procs[holder.pid] = holder
+
+        subproc = getattr(browser, "_process", None) if browser is not None else None
+        # Share the grace period across the entire Chromium process tree. The
+        # network service can still be writing the profile after the parent exits.
+        graceful_deadline = time.monotonic() + 2.0
+
+        if browser is not None:
+            try:
+                uc.util.get_registered_instances().discard(browser)
+            except Exception:
+                pass
+
+            # 1. Ask Chromium cleanly via CDP Browser.close() so NetworkService flushes Cookies DB
+            try:
+                await asyncio.wait_for(
+                    browser.send(uc.cdp.browser.close()),
+                    timeout=0.35,
+                )
+            except Exception:
+                pass
+
+            # Snapshot any newly-spawned helper children right before teardown
+            if root_proc is not None:
+                try:
+                    for child in root_proc.children(recursive=True):
+                        child_procs[child.pid] = child
+                except psutil.Error:
+                    pass
+
+            targets_raw = getattr(browser, "_targets", None)
+            if isinstance(targets_raw, list):
+                for target_conn in list(targets_raw):
+                    aclose_fn = getattr(target_conn, "aclose", None)
+                    if callable(aclose_fn):
+                        with contextlib.suppress(Exception):
+                            await asyncio.wait_for(aclose_fn(), timeout=0.1)
+
+            try:
+                await asyncio.wait_for(browser.aclose(), timeout=0.15)
+            except Exception:
+                pass
+
+        await self._stop_pipe_drainers()
+
+        # Let asyncio reap its own subprocess before falling back to psutil.
+        if subproc is not None and subproc.returncode is None:
+            try:
+                await asyncio.wait_for(
+                    subproc.wait(), max(0.0, graceful_deadline - time.monotonic())
+                )
+            except TimeoutError:
+                pass
+
+        processes = list(child_procs.values())
+        if root_proc is not None and (subproc is None or subproc.returncode is None):
+            processes.append(root_proc)
+        if processes:
+            _, remaining = await asyncio.to_thread(
+                psutil.wait_procs, processes, max(0.0, graceful_deadline - time.monotonic())
+            )
+            if remaining:
+                logger.warning("Forcing shutdown of %d remaining browser process(es)", len(remaining))
+            for p in remaining:
+                try:
+                    p.terminate()
+                except psutil.Error:
+                    pass
+            if remaining:
+                _, still_alive = await asyncio.to_thread(psutil.wait_procs, remaining, 0.25)
+                for p in still_alive:
+                    try:
+                        p.kill()
+                    except psutil.Error:
+                        pass
+                if still_alive:
+                    await asyncio.to_thread(psutil.wait_procs, still_alive, 1.0)
+
+        if subproc is not None and getattr(subproc, "returncode", 0) is None:
+            try:
+                await asyncio.wait_for(subproc.wait(), timeout=0.15)
+            except Exception:
+                pass
+
+        if self._proxy_bridge is not None:
+            await self._proxy_bridge.stop()
+            self._proxy_bridge = None
+
+        if self._xvfb is not None:
+            await self._xvfb.stop()
+            self._xvfb = None
+
     async def start(self) -> None:
         """Start Xvfb (if Linux headless), proxy bridge (if configured), and persistent nodriver."""
         async with self._lifecycle_lock:
             if self.is_running:
                 return
-
-            self.user_data_dir.mkdir(parents=True, exist_ok=True)
-            cleanup_stale_profile_locks(self.user_data_dir)
-            self._executable_path = discover_browser_executable(self.configured_executable)
-
-            if sys.platform.startswith("linux") and self.linux_enable_xvfb:
-                self._xvfb = XvfbSupervisor(
-                    display=self.xvfb_display,
-                    enable_xvfb=self.linux_enable_xvfb,
+            if self._browser is not None or self._browser_pid is not None:
+                logger.warning(
+                    "Cleaning up unhealthy/disconnected Chromium instance (pid=%s) before start",
+                    self._browser_pid,
                 )
-                await self._xvfb.start()
-
-            browser_args: list[str] = [
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--disable-session-crashed-bubble",
-                "--disable-background-networking",
-                "--window-size=1366,900",
-            ]
-            if sys.platform.startswith("linux"):
-                browser_args.append("--disable-dev-shm-usage")
-
-            if self.proxy_url:
-                if LocalProxyBridge.requires_bridge(self.proxy_url):
-                    self._proxy_bridge = LocalProxyBridge(self.proxy_url)
-                    local_proxy = await self._proxy_bridge.start()
-                    browser_args.append(f"--proxy-server={local_proxy}")
-                else:
-                    browser_args.append(f"--proxy-server={self.proxy_url}")
-                if not self.proxy_bypass_loopback:
-                    browser_args.append("--proxy-bypass-list=<-loopback>")
-
-            use_sandbox = not self._should_disable_sandbox()
-            try:
-                browser = await uc.start(
-                    user_data_dir=str(self.user_data_dir.resolve()),
-                    headless=False,
-                    browser_executable_path=str(self._executable_path),
-                    browser_args=browser_args,
-                    sandbox=use_sandbox,
-                    lang="en-US",
-                )
-            except Exception:
-                if self._proxy_bridge is not None:
-                    await self._proxy_bridge.stop()
-                    self._proxy_bridge = None
-                if self._xvfb is not None:
-                    await self._xvfb.stop()
-                    self._xvfb = None
-                raise
-
-            self._browser = browser
-            self._browser_pid = getattr(browser, "_process_pid", None) or getattr(
-                getattr(browser, "_process", None), "pid", None
-            )
-            self._network_enabled_tabs.clear()
-            logger.info(
-                "Started NodriverBrowserEngine (pid=%s, executable=%s, profile=%s)",
-                self._browser_pid,
-                self._executable_path,
-                self.user_data_dir,
-            )
+                await self._stop_locked()
+            await self._start_locked()
 
     async def stop(self) -> None:
         """Gracefully flush cookies & terminate browser + descendant processes within < 3s."""
         async with self._lifecycle_lock:
-            browser = self._browser
-            root_pid = self._browser_pid
-            self._browser = None
-            self._browser_pid = None
-            self._network_enabled_tabs.clear()
+            await self._stop_locked()
 
-            root_proc: psutil.Process | None = None
-            child_procs: dict[int, psutil.Process] = {}
-            if root_pid is not None and psutil.pid_exists(root_pid):
-                try:
-                    root_proc = psutil.Process(root_pid)
-                    for child in root_proc.children(recursive=True):
-                        child_procs[child.pid] = child
-                except psutil.Error:
-                    root_proc = None
-            elif self.user_data_dir.exists():
-                for holder in find_processes_using_profile(self.user_data_dir):
-                    child_procs[holder.pid] = holder
-
-            subproc = getattr(browser, "_process", None) if browser is not None else None
-            # Share the grace period across the entire Chromium process tree. The
-            # network service can still be writing the profile after the parent exits.
-            graceful_deadline = time.monotonic() + 2.0
-
-            if browser is not None:
-                try:
-                    uc.util.get_registered_instances().discard(browser)
-                except Exception:
-                    pass
-
-                # 1. Ask Chromium cleanly via CDP Browser.close() so NetworkService flushes Cookies DB
-                try:
-                    await asyncio.wait_for(
-                        browser.send(uc.cdp.browser.close()),
-                        timeout=0.35,
-                    )
-                except Exception:
-                    pass
-
-                # Snapshot any newly-spawned helper children right before teardown
-                if root_proc is not None:
-                    try:
-                        for child in root_proc.children(recursive=True):
-                            child_procs[child.pid] = child
-                    except psutil.Error:
-                        pass
-
-                try:
-                    await asyncio.wait_for(browser.aclose(), timeout=0.15)
-                except Exception:
-                    pass
-
-            # Let asyncio reap its own subprocess before falling back to psutil.
-            if subproc is not None and subproc.returncode is None:
-                try:
-                    await asyncio.wait_for(
-                        subproc.wait(), max(0.0, graceful_deadline - time.monotonic())
-                    )
-                except TimeoutError:
-                    pass
-
-            processes = list(child_procs.values())
-            if root_proc is not None and (subproc is None or subproc.returncode is None):
-                processes.append(root_proc)
-            if processes:
-                _, remaining = await asyncio.to_thread(
-                    psutil.wait_procs, processes, max(0.0, graceful_deadline - time.monotonic())
-                )
-                if remaining:
-                    logger.warning("Forcing shutdown of %d remaining browser process(es)", len(remaining))
-                for p in remaining:
-                    try:
-                        p.terminate()
-                    except psutil.Error:
-                        pass
-                if remaining:
-                    _, still_alive = await asyncio.to_thread(psutil.wait_procs, remaining, 0.25)
-                    for p in still_alive:
-                        try:
-                            p.kill()
-                        except psutil.Error:
-                            pass
-                    if still_alive:
-                        await asyncio.to_thread(psutil.wait_procs, still_alive, 0.2)
-
-            if subproc is not None and getattr(subproc, "returncode", 0) is None:
-                try:
-                    await asyncio.wait_for(subproc.wait(), timeout=0.15)
-                except Exception:
-                    pass
-
-            if self._proxy_bridge is not None:
-                await self._proxy_bridge.stop()
-                self._proxy_bridge = None
-
-            if self._xvfb is not None:
-                await self._xvfb.stop()
-                self._xvfb = None
+    async def restart(self, *, reason: str = "") -> uc.Browser:
+        """Atomically terminate a dead/hung Chromium instance and launch a fresh browser on the same profile."""
+        async with self._lifecycle_lock:
+            logger.warning(
+                "Restarting NodriverBrowserEngine (old_pid=%s%s)",
+                self._browser_pid,
+                f", reason={reason}" if reason else "",
+            )
+            await self._stop_locked()
+            await self._start_locked()
+            assert self._browser is not None
+            return self._browser
 
     async def _ensure_started(self) -> uc.Browser:
         if not self.is_running:
@@ -681,8 +801,23 @@ class NodriverBrowserEngine:
         assert self._browser is not None
         return self._browser
 
+    async def _attach_tab(self, tab: uc.Tab) -> uc.Tab:
+        target_id = str(getattr(getattr(tab, "target", None), "target_id", id(tab)))
+        if (
+            isinstance(tab, uc.Connection)
+            and getattr(tab, "socket", None) is not None
+            and not _is_uc_connection_open(tab)
+        ):
+            self._network_enabled_tabs.discard(target_id)
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(tab.aclose(), timeout=0.5)
+            tab.socket = None
+            tab.session_id = None
+        await asyncio.wait_for(tab.attach(), timeout=self._cdp_command_timeout_s)
+        return tab
+
     async def _get_primary_tab(self, browser: uc.Browser) -> uc.Tab:
-        await browser.update_targets()
+        await asyncio.wait_for(browser.update_targets(), timeout=self._cdp_command_timeout_s)
         page_tabs: list[uc.Tab] = []
         base_host = (urlsplit(self.dmit_base_url).hostname or "").lower()
         for target in browser.targets:
@@ -698,13 +833,14 @@ class NodriverBrowserEngine:
         for tab in page_tabs:
             t_url = str(getattr(getattr(tab, "target", None), "url", "") or "").lower()
             if (base_host and base_host in t_url) or "dmit.io" in t_url:
-                await tab.attach()
-                return tab
+                return await self._attach_tab(tab)
 
         if page_tabs:
-            await page_tabs[0].attach()
-            return page_tabs[0]
-        return await browser.get("about:blank")
+            return await self._attach_tab(page_tabs[0])
+        return await asyncio.wait_for(
+            browser.get("about:blank"),
+            timeout=self._cdp_command_timeout_s,
+        )
 
     async def _eval_js(
         self,
@@ -734,9 +870,78 @@ class NodriverBrowserEngine:
     async def _ensure_tab_network_enabled(self, tab: uc.Tab) -> None:
         target_id = str(getattr(getattr(tab, "target", None), "target_id", id(tab)))
         if target_id not in self._network_enabled_tabs:
-            await tab.send(uc.cdp.page.enable())
-            await tab.send(uc.cdp.network.enable())
+            await asyncio.wait_for(
+                tab.send(uc.cdp.page.enable()),
+                timeout=self._cdp_command_timeout_s,
+            )
+            await asyncio.wait_for(
+                tab.send(uc.cdp.network.enable()),
+                timeout=self._cdp_command_timeout_s,
+            )
             self._network_enabled_tabs.add(target_id)
+
+    async def _probe_cdp_responsive(
+        self,
+        browser: uc.Browser | None,
+        tab: uc.Tab | None = None,
+    ) -> bool:
+        """Actively ping browser and active tab CDP channels to detect zombie/hung WebSockets."""
+        if browser is None or not self.is_running:
+            return False
+        try:
+            await asyncio.wait_for(
+                browser.send(uc.cdp.browser.get_version()),
+                timeout=self._cdp_ping_timeout_s,
+            )
+            if tab is not None:
+                if isinstance(tab, uc.Connection) and not _is_uc_connection_open(tab):
+                    return False
+                await asyncio.wait_for(
+                    tab.send(uc.cdp.page.stop_loading()),
+                    timeout=self._cdp_ping_timeout_s,
+                )
+                await asyncio.wait_for(
+                    self._eval_js(tab, "1"),
+                    timeout=self._cdp_ping_timeout_s,
+                )
+            return True
+        except Exception:
+            return False
+
+    async def _recover_if_cdp_unhealthy(
+        self,
+        exc: BaseException,
+        browser: uc.Browser | None,
+        tab: uc.Tab | None = None,
+    ) -> bool:
+        """Check whether an error/timeout stems from a dead or hung CDP session; restart Chromium if so."""
+        exc_msg_lower = str(exc).lower()
+        is_ws_error = (
+            isinstance(
+                exc,
+                (ConnectionError, EOFError, websockets.exceptions.WebSocketException),
+            )
+            or "websocket" in exc_msg_lower
+            or "connection closed" in exc_msg_lower
+        )
+        should_restart = not self.is_running or is_ws_error
+        if not should_restart:
+            cdp_ok = await self._probe_cdp_responsive(browser, tab)
+            if not cdp_ok:
+                should_restart = True
+            elif (
+                isinstance(exc, TimeoutError)
+                and self._consecutive_nav_timeouts >= self._max_consecutive_timeouts_before_restart
+            ):
+                should_restart = True
+
+        if not should_restart:
+            return False
+
+        self._cdp_unhealthy = True
+        self._consecutive_nav_timeouts = 0
+        await self.restart(reason=_format_cdp_exception(exc))
+        return True
 
     async def _capture_current_tab(
         self,
@@ -861,18 +1066,31 @@ class NodriverBrowserEngine:
                         await asyncio.sleep(0.25)
                 except Exception:
                     pass
+        except TimeoutError as exc:
+            raise TimeoutError(
+                f"Browser CDP navigation to {url} timed out after {timeout_s:.1f}s"
+            ) from exc
         finally:
             tab.remove_handler(uc.cdp.network.ResponseReceived, _on_response)
             tab.remove_handler(uc.cdp.page.LoadEventFired, _on_load)
 
         elapsed_ms = max(1, int((time.perf_counter_ns() - start_ns) / 1_000_000))
-        return await self._capture_current_tab(
-            tab,
-            requested_url=url,
-            http_status=capture.status,
-            cf_ray=capture.cf_ray,
-            elapsed_ms=elapsed_ms,
-        )
+        snapshot_timeout = max(self._cdp_command_timeout_s, min(timeout_s, 15.0))
+        try:
+            return await asyncio.wait_for(
+                self._capture_current_tab(
+                    tab,
+                    requested_url=url,
+                    http_status=capture.status,
+                    cf_ray=capture.cf_ray,
+                    elapsed_ms=elapsed_ms,
+                ),
+                timeout=snapshot_timeout,
+            )
+        except TimeoutError as exc:
+            raise TimeoutError(
+                f"Browser CDP snapshot capture for {url} timed out after {snapshot_timeout:.1f}s"
+            ) from exc
 
     async def fetch_page(
         self,
@@ -883,9 +1101,29 @@ class NodriverBrowserEngine:
     ) -> RawPageSnapshot:
         """Fetch a single rendered page through persistent nodriver at the given priority."""
         async with self._scheduler.slot(priority):
-            browser = await self._ensure_started()
-            tab = await self._get_primary_tab(browser)
-            return await self._navigate_and_capture(tab, url, timeout_s=timeout_s)
+            for attempt in range(2):
+                browser: uc.Browser | None = None
+                tab: uc.Tab | None = None
+                try:
+                    browser = await self._ensure_started()
+                    tab = await self._get_primary_tab(browser)
+                    snap = await self._navigate_and_capture(tab, url, timeout_s=timeout_s)
+                    self._consecutive_nav_timeouts = 0
+                    return snap
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    if isinstance(exc, TimeoutError):
+                        self._consecutive_nav_timeouts += 1
+                    restarted = await self._recover_if_cdp_unhealthy(exc, browser, tab)
+                    if restarted and attempt == 0:
+                        logger.info(
+                            "Retrying fetch_page(%s) on newly restarted Chromium instance",
+                            url,
+                        )
+                        continue
+                    raise
+            raise RuntimeError(f"Unreachable retry exhaustion in fetch_page({url})")
 
     async def run_exclusive_checkout(
         self,
@@ -893,12 +1131,38 @@ class NodriverBrowserEngine:
     ) -> dict[str, Any]:
         """Preempt queued probes at priority=0 and run multi-step checkout atomically."""
         async with self._scheduler.slot(PRIORITY_CHECKOUT):
-            browser = await self._ensure_started()
-            tab = await self._get_primary_tab(browser)
-            await self._ensure_tab_network_enabled(tab)
+            browser: uc.Browser | None = None
+            tab: uc.Tab | None = None
+            for attempt in range(2):
+                try:
+                    browser = await self._ensure_started()
+                    tab = await self._get_primary_tab(browser)
+                    await self._ensure_tab_network_enabled(tab)
+                    break
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    if isinstance(exc, TimeoutError):
+                        self._consecutive_nav_timeouts += 1
+                    restarted = await self._recover_if_cdp_unhealthy(exc, browser, tab)
+                    if restarted and attempt == 0:
+                        logger.info("Retrying exclusive checkout pre-flight after Chromium restart")
+                        continue
+                    raise
+
+            assert browser is not None and tab is not None
             ctx = CheckoutPageContext(self, browser, tab)
-            result = await task_fn(ctx)
-            return dict(result) if isinstance(result, dict) else {"result": result}
+            try:
+                result = await task_fn(ctx)
+                self._consecutive_nav_timeouts = 0
+                return dict(result) if isinstance(result, dict) else {"result": result}
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if isinstance(exc, TimeoutError):
+                    self._consecutive_nav_timeouts += 1
+                await self._recover_if_cdp_unhealthy(exc, browser, tab)
+                raise
 
     def _resolve_target_url(self, url_or_path: str) -> str:
         if url_or_path.startswith("/"):
@@ -1033,15 +1297,37 @@ class NodriverBrowserEngine:
         """Open target_url in the persistent browser and surface local window or Linux noVNC mode."""
         resolved_url = self._resolve_target_url(target_url)
         async with self._scheduler.slot(PRIORITY_INTERACTIVE):
-            browser = await self._ensure_started()
-            tab = await self._get_primary_tab(browser)
-            await self._navigate_and_capture(tab, resolved_url, timeout_s=20.0)
-            try:
-                await tab.bring_to_front()
-            except Exception:
-                pass
-            if sys.platform.startswith("win") and self._browser_pid is not None:
-                _bring_windows_pid_to_foreground(self._browser_pid)
+            for attempt in range(2):
+                browser: uc.Browser | None = None
+                tab: uc.Tab | None = None
+                try:
+                    browser = await self._ensure_started()
+                    tab = await self._get_primary_tab(browser)
+                    await self._navigate_and_capture(tab, resolved_url, timeout_s=20.0)
+                    self._consecutive_nav_timeouts = 0
+                    try:
+                        await asyncio.wait_for(
+                            tab.bring_to_front(),
+                            timeout=self._cdp_command_timeout_s,
+                        )
+                    except Exception:
+                        pass
+                    if sys.platform.startswith("win") and self._browser_pid is not None:
+                        _bring_windows_pid_to_foreground(self._browser_pid)
+                    break
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    if isinstance(exc, TimeoutError):
+                        self._consecutive_nav_timeouts += 1
+                    restarted = await self._recover_if_cdp_unhealthy(exc, browser, tab)
+                    if restarted and attempt == 0:
+                        logger.info(
+                            "Retrying open_visible_takeover(%s) on newly restarted Chromium instance",
+                            resolved_url,
+                        )
+                        continue
+                    raise
 
         if sys.platform.startswith("linux") and self.linux_enable_novnc:
             return "novnc"

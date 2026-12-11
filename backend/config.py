@@ -88,6 +88,7 @@ class Settings(BaseSettings):
     # 基础运行与安全
     APP_HOST: str = "127.0.0.1"
     APP_PORT: int = Field(default=8090, ge=1, le=65535)
+    LOG_LEVEL: str = "INFO"
     DATA_DIR: Path = Path("./data")
     SECRETS_DIR: Path | None = None
     MASTER_KEY_PATH: Path | None = None

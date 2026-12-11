@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 import logging
+import os
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +43,46 @@ from backend.services.scheduler import TieredScheduler
 from backend.services.session_guard import SessionGuard
 from backend.services.telegram_bot import TelegramBotController
 
+_LOG_FORMAT = "%(asctime)s %(levelname)s [%(name)s] %(message)s"
+_VALID_LOG_LEVELS: dict[str, int] = {
+    "CRITICAL": logging.CRITICAL,
+    "ERROR": logging.ERROR,
+    "WARNING": logging.WARNING,
+    "WARN": logging.WARNING,
+    "INFO": logging.INFO,
+    "DEBUG": logging.DEBUG,
+}
+_owns_root_logging = False
+
+
+def configure_logging(level: str | int | None = None) -> int:
+    """Initialize root and `backend.*` log levels so INFO diagnostics are emitted under Uvicorn."""
+    global _owns_root_logging
+    if isinstance(level, int):
+        resolved_level = level
+    else:
+        raw_level = (
+            str(level).strip()
+            if level is not None and str(level).strip()
+            else os.environ.get("LOG_LEVEL", "INFO").strip()
+        ).upper()
+        resolved_level = _VALID_LOG_LEVELS.get(raw_level, logging.INFO)
+
+    root_logger = logging.getLogger()
+    if not root_logger.handlers:
+        logging.basicConfig(level=resolved_level, format=_LOG_FORMAT)
+        _owns_root_logging = True
+    elif _owns_root_logging:
+        root_logger.setLevel(resolved_level)
+
+    logging.getLogger("backend").setLevel(resolved_level)
+    noisy_floor = max(resolved_level, logging.WARNING)
+    logging.getLogger("httpx").setLevel(noisy_floor)
+    logging.getLogger("httpcore").setLevel(noisy_floor)
+    return resolved_level
+
+
+configure_logging()
 logger = logging.getLogger(__name__)
 
 DEFAULT_FRONTEND_DIST = Path(__file__).resolve().parent.parent / "frontend" / "dist"
@@ -67,10 +108,12 @@ def create_app(
     frontend_dist_dir: Path | None = None,
 ) -> FastAPI:
     """Assemble full-stack FastAPI app wiring M1 DB/Browser + M2 Scheduler/Guard + M3 Checkout/Notify/TG + M4 SPA."""
+    configure_logging(settings.LOG_LEVEL if settings is not None else None)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         cfg = settings or get_settings()
+        configure_logging(cfg.LOG_LEVEL)
         cfg.ensure_master_key()
         if cfg.admin_password_was_generated:
             logger.warning(
